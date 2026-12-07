@@ -4,8 +4,12 @@ This module provides an easy-to-use Python client for interacting with TF_System
 
 import aiohttp
 import os
+from contextvars import ContextVar
 from typing import Optional, Dict, List
 from datetime import datetime
+
+# Task-isolated Discord Guild ID so concurrent commands from multiple guilds never race
+_current_guild_id: ContextVar[Optional[str]] = ContextVar("tf_api_guild_id", default=None)
 
 
 class TFSystemAPI:
@@ -62,16 +66,27 @@ class TFSystemAPI:
         elif self.discord_group_id:
             self.headers['X-Discord-Group-ID'] = str(self.discord_group_id)
 
-        # In-memory TTL cache for dynamic configuration
-        self._activity_types_cache = None
-        self._activity_types_cache_time = None
-        self._quotas_cache = None
-        self._quotas_cache_time = None
-        self._group_cache = {}
+        # Per-tenant in-memory TTL caches (keyed by guild/tenant scope)
+        self._activity_types_cache: Dict[str, Dict] = {}
+        self._quotas_cache: Dict[str, Dict] = {}
+        self._ranks_cache: Dict[str, Dict] = {}
+        self._group_cache: Dict[str, Dict] = {}
         self._cache_ttl = 300  # 5 minutes
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    def bind_guild(self, discord_group_id: Optional[str]):
+        """Bind Discord Guild ID to the current async task (race-free across concurrent guilds)."""
+        _current_guild_id.set(str(discord_group_id) if discord_group_id else None)
 
     def set_tenant(self, group_id: Optional[int] = None, roblox_group_id: Optional[str] = None, discord_group_id: Optional[str] = None):
-        """Switch tenant scope dynamically on client instance"""
+        """
+        Backwards-compatible tenant binder.
+        When discord_group_id is passed, binds strictly to the current async task via ContextVar
+        instead of mutating global headers (preventing cross-guild race conditions).
+        """
+        if discord_group_id:
+            self.bind_guild(str(discord_group_id))
+            return
         if group_id:
             self.group_id = group_id
             self.headers['X-Group-ID'] = str(group_id)
@@ -82,54 +97,82 @@ class TFSystemAPI:
             self.headers['X-Roblox-Group-ID'] = str(roblox_group_id)
             self.headers.pop('X-Group-ID', None)
             self.headers.pop('X-Discord-Group-ID', None)
-        elif discord_group_id:
-            self.discord_group_id = str(discord_group_id)
-            self.headers['X-Discord-Group-ID'] = str(discord_group_id)
-            self.headers.pop('X-Group-ID', None)
-            self.headers.pop('X-Roblox-Group-ID', None)
-        # Invalidate caches upon switching tenant
-        self._activity_types_cache = None
-        self._quotas_cache = None
 
-    
+    def _effective_cache_key(self, guild_id: Optional[str] = None) -> str:
+        eff_guild = guild_id or _current_guild_id.get()
+        if eff_guild:
+            return f"guild:{eff_guild}"
+        if self.group_id:
+            return f"group:{self.group_id}"
+        if self.roblox_group_id:
+            return f"roblox:{self.roblox_group_id}"
+        if self.discord_group_id:
+            return f"guild:{self.discord_group_id}"
+        return "default"
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=15)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+        return self._session
+
+    async def close(self):
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
     async def _request(self, method: str, endpoint: str, **kwargs) -> Dict:
-        """Make an HTTP request to the API with optional per-request guild_id multi-tenant routing"""
+        """Make an HTTP request to the API with task-isolated or explicit guild_id multi-tenant routing."""
         url = f"{self.api_url}{endpoint}"
-        
+
         req_headers = self.headers.copy()
-        guild_id = kwargs.pop('guild_id', None)
+        guild_id = kwargs.pop('guild_id', None) or _current_guild_id.get()
         if guild_id:
+            # Ensure X-Discord-Group-ID takes precedence over any default X-Group-ID / X-Roblox-Group-ID
+            req_headers.pop('X-Group-ID', None)
+            req_headers.pop('X-Roblox-Group-ID', None)
             req_headers['X-Discord-Group-ID'] = str(guild_id)
         if 'headers' in kwargs:
             req_headers.update(kwargs.pop('headers'))
 
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.request(method, url, headers=req_headers, **kwargs) as response:
-                    data = await response.json()
-                    
-                    # Check for rate limiting
-                    if response.status == 429:
-                        return {
-                            'success': False,
-                            'error': 'rate_limit',
-                            'message': 'Rate limit exceeded. Please wait a moment and try again.',
-                            **data
-                        }
-                    
-                    return data
-            except aiohttp.ClientError as e:
-                return {
-                    'success': False,
-                    'error': 'connection_error',
-                    'message': f'Failed to connect to TF System: {str(e)}'
-                }
-            except Exception as e:
-                return {
-                    'success': False,
-                    'error': 'unknown_error',
-                    'message': f'Unexpected error: {str(e)}'
-                }
+        session = await self._get_session()
+        try:
+            async with session.request(method, url, headers=req_headers, **kwargs) as response:
+                try:
+                    data = await response.json(content_type=None)
+                except Exception:
+                    raw_text = await response.text()
+                    return {
+                        'success': False,
+                        'error': f'http_{response.status}',
+                        'message': f'Backend returned non-JSON response (HTTP {response.status}): {raw_text[:200]}',
+                    }
+
+                if not isinstance(data, dict):
+                    data = {'data': data}
+
+                # Check for rate limiting
+                if response.status == 429:
+                    return {
+                        'success': False,
+                        'error': 'rate_limit',
+                        'message': 'Rate limit exceeded. Please wait a moment and try again.',
+                        **data
+                    }
+
+                return data
+        except aiohttp.ClientError as e:
+            return {
+                'success': False,
+                'error': 'connection_error',
+                'message': f'Failed to connect to TF System: {str(e)}'
+            }
+        except Exception as e:
+            return {
+                'success': False,
+                'error': 'unknown_error',
+                'message': f'Unexpected error: {str(e)}'
+            }
     
     # ========================================
     # SYSTEM STATUS
@@ -281,14 +324,21 @@ class TFSystemAPI:
     # RANK MANAGEMENT
     # ========================================
     
-    async def get_ranks(self) -> Dict:
-        """
-        Get list of all available ranks
-        
-        Returns:
-            dict: List of ranks with Roblox mappings
-        """
-        return await self._request('GET', '/ranks')
+    async def get_ranks(self, force_refresh: bool = False, guild_id: Optional[str] = None) -> Dict:
+        """Get list of all available ranks (cached per tenant for 5 minutes)."""
+        key = self._effective_cache_key(guild_id)
+        now = datetime.utcnow()
+        entry = self._ranks_cache.get(key)
+        if not force_refresh and entry and (now - entry['time']).total_seconds() < self._cache_ttl:
+            return entry['data']
+
+        result = await self._request('GET', '/ranks', guild_id=guild_id)
+        if result.get('success'):
+            self._ranks_cache[key] = {'time': now, 'data': result}
+            return result
+        if entry:
+            return entry['data']
+        return result
     
     # ========================================
     # ACTIVITY MANAGEMENT
@@ -518,52 +568,46 @@ class TFSystemAPI:
     # DYNAMIC ACTIVITIES & QUOTAS
     # ========================================
 
-    async def get_activity_types(self, force_refresh: bool = False) -> List[Dict]:
+    async def get_activity_types(self, force_refresh: bool = False, guild_id: Optional[str] = None) -> List[Dict]:
         """
         Get all configured active activity types from the API.
-        Results are cached in-memory for 5 minutes.
+        Results are cached in-memory per tenant for 5 minutes.
         """
+        key = self._effective_cache_key(guild_id)
         now = datetime.utcnow()
-        if (
-            not force_refresh
-            and self._activity_types_cache is not None
-            and self._activity_types_cache_time is not None
-            and (now - self._activity_types_cache_time).total_seconds() < self._cache_ttl
-        ):
-            return self._activity_types_cache
+        entry = self._activity_types_cache.get(key)
+        if not force_refresh and entry and (now - entry['time']).total_seconds() < self._cache_ttl:
+            return entry['data']
 
-        result = await self._request('GET', '/activity-types')
+        result = await self._request('GET', '/activity-types', guild_id=guild_id)
         if result.get('success'):
-            self._activity_types_cache = result.get('activity_types', [])
-            self._activity_types_cache_time = now
-            return self._activity_types_cache
+            data = result.get('activity_types', [])
+            self._activity_types_cache[key] = {'time': now, 'data': data}
+            return data
 
-        if self._activity_types_cache is not None:
-            return self._activity_types_cache
+        if entry:
+            return entry['data']
         return []
 
-    async def get_rank_quotas(self, force_refresh: bool = False) -> List[Dict]:
+    async def get_rank_quotas(self, force_refresh: bool = False, guild_id: Optional[str] = None) -> List[Dict]:
         """
         Get all configured rank quotas from the API.
-        Results are cached in-memory for 5 minutes.
+        Results are cached in-memory per tenant for 5 minutes.
         """
+        key = self._effective_cache_key(guild_id)
         now = datetime.utcnow()
-        if (
-            not force_refresh
-            and self._quotas_cache is not None
-            and self._quotas_cache_time is not None
-            and (now - self._quotas_cache_time).total_seconds() < self._cache_ttl
-        ):
-            return self._quotas_cache
+        entry = self._quotas_cache.get(key)
+        if not force_refresh and entry and (now - entry['time']).total_seconds() < self._cache_ttl:
+            return entry['data']
 
-        result = await self._request('GET', '/quotas')
+        result = await self._request('GET', '/quotas', guild_id=guild_id)
         if result.get('success'):
-            self._quotas_cache = result.get('quotas', [])
-            self._quotas_cache_time = now
-            return self._quotas_cache
+            data = result.get('quotas', [])
+            self._quotas_cache[key] = {'time': now, 'data': data}
+            return data
 
-        if self._quotas_cache is not None:
-            return self._quotas_cache
+        if entry:
+            return entry['data']
         return []
 
     async def get_activity_info(self, activity_name: str) -> Optional[Dict]:

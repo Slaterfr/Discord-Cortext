@@ -447,17 +447,18 @@ class TFSystemCog(commands.Cog):
         return False
 
     async def _resolve_guild_access(self, guild_id) -> bool:
-        """Verify guild access and configure tf_api tenant scope for this guild."""
+        """Verify guild access and bind tf_api tenant scope strictly to this async task."""
+        # Reject Direct Messages to prevent cross-tenant/default-tenant bypass
         if not guild_id:
-            return not bool(ALLOWED_GUILD_ID)
+            return False
         guild_id_str = str(guild_id)
         if ALLOWED_GUILD_ID and guild_id_str == str(ALLOWED_GUILD_ID):
-            tf_api.set_tenant(discord_group_id=guild_id_str)
+            tf_api.bind_guild(guild_id_str)
             return True
         try:
             grp_res = await tf_api.get_group_by_discord_id(guild_id_str)
             if grp_res.get('success'):
-                tf_api.set_tenant(discord_group_id=guild_id_str)
+                tf_api.bind_guild(guild_id_str)
                 return True
         except Exception as e:
             print(f"[TF Commands] Error resolving guild tenant for {guild_id_str}: {e}")
@@ -471,14 +472,17 @@ class TFSystemCog(commands.Cog):
 
         # Check if bot is mentioned
         if self.bot.user.mentioned_in(message) and not message.mention_everyone:
-            # Check if bot has permission to send messages in this channel
-            if message.guild:
-                permissions = message.channel.permissions_for(message.guild.me)
-                if not permissions.send_messages:
-                    return
-            
+            # Require a registered Discord server (block DMs)
+            if not message.guild:
+                await message.channel.send("⚠️ Please run Nexus commands inside a registered Discord server.")
+                return
+
+            permissions = message.channel.permissions_for(message.guild.me)
+            if not permissions.send_messages:
+                return
+
             # Check for allowed guild or multi-tenant sector guild
-            if message.guild and not await self._resolve_guild_access(message.guild.id):
+            if not await self._resolve_guild_access(message.guild.id):
                 return
             # Clean content: remove mention
             content = message.content.replace(f'<@{self.bot.user.id}>', '').strip()
@@ -680,6 +684,10 @@ class TFSystemCog(commands.Cog):
                 'bulk_log_activity': 'log_activity',
                 'remove_activity': 'delete_activity',
                 'bulk_remove_activity': 'delete_activity',
+                'get_member_info': 'view_data',
+                'list_members': 'view_data',
+                'count_activities': 'view_data',
+                'check_points': 'view_data',
                 'list_activities': 'view_data',
                 'list_quotas': 'view_data',
             }
@@ -790,15 +798,24 @@ class TFSystemCog(commands.Cog):
         
         if result.get('success'):
             member = result['member']
+            if result.get('unchanged'):
+                current_rank = member.get('current_rank') or new_rank
+                await handler.send(
+                    f"ℹ️ **{member['discord_username']}** already holds the rank **{current_rank}**."
+                )
+                return
+
             roblox_sync = result.get('roblox_sync', {})
-            
+            old_rank = member.get('old_rank') or member.get('current_rank') or 'Unknown'
+            updated_rank = member.get('new_rank') or member.get('current_rank') or new_rank
+
             embed = discord.Embed(
                 title="✅ Rank Updated",
                 description=f"Successfully updated **{member['discord_username']}**'s rank",
                 color=discord.Color.green()
             )
-            embed.add_field(name="Old Rank", value=member['old_rank'], inline=True)
-            embed.add_field(name="New Rank", value=member['new_rank'], inline=True)
+            embed.add_field(name="Old Rank", value=old_rank, inline=True)
+            embed.add_field(name="New Rank", value=updated_rank, inline=True)
             embed.add_field(name="Roblox Sync", 
                           value="✅ Success" if roblox_sync.get('success') else "❌ Failed",
                           inline=False)
@@ -904,9 +921,9 @@ class TFSystemCog(commands.Cog):
     
     async def _handle_add_member(self, handler: ResponseHandler, params: dict):
         """Handle add member requests"""
-        discord_username = params.get('discord_username')
-        roblox_username = params.get('roblox_username')
-        rank = params.get('rank', 'Aspirant')
+        discord_username = params.get('discord_username') or params.get('member_name')
+        roblox_username = params.get('roblox_username') or params.get('member_name')
+        rank = params.get('rank') or params.get('new_rank') or 'Aspirant'
         
         if not discord_username:
             await handler.send("❌ I need a Discord username.")
@@ -1293,10 +1310,10 @@ class TFSystemCog(commands.Cog):
                     embed.add_field(name="Status", value=bar, inline=False)
                     
                     if percentage >= 100:
-                        embed.add_field(name="", value="✅ Quota complete!", inline=False)
+                        embed.add_field(name="Standing", value="✅ Quota complete!", inline=False)
                     else:
-                        points_needed = quota - total_points
-                        embed.add_field(name="", value=f"⏳ {points_needed} more points needed", inline=False)
+                        points_needed = round(quota - total_points, 2)
+                        embed.add_field(name="Standing", value=f"⏳ {points_needed} more points needed", inline=False)
                 
                 await handler.send(embed=embed)
             else:
