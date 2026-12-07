@@ -364,6 +364,275 @@ async def parse_intent_with_groq(user_message: str) -> dict:
         }
 
 
+async def _deliver_bot_message(
+    bot: commands.Bot,
+    interaction: discord.Interaction,
+    target_channel_id: Optional[str],
+    body: str,
+    embed_title: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Resolve channel, enforce guild boundary, and deliver a plain or embed message through Cortex."""
+    clean_body = (body or "").replace("\\n", "\n").strip()
+    if not clean_body:
+        return False, "Message body cannot be empty."
+
+    # Resolve target channel
+    target_channel = None
+    if target_channel_id:
+        digits = re.sub(r"\D", "", str(target_channel_id))
+        if not digits:
+            return False, f"Invalid channel ID: `{target_channel_id}`."
+        cid_int = int(digits)
+        target_channel = bot.get_channel(cid_int)
+        if target_channel is None:
+            try:
+                target_channel = await bot.fetch_channel(cid_int)
+            except Exception as e:
+                return False, f"Could not access channel `{cid_int}`: {e}"
+    else:
+        target_channel = interaction.channel
+
+    if not target_channel or not hasattr(target_channel, "send"):
+        return False, "Target channel is not a text-capable channel."
+
+    # Security: non-developers may only send to channels inside the same Discord server
+    target_guild = getattr(target_channel, "guild", None)
+    if interaction.user.id != DEVELOPER_DISCORD_ID:
+        if not target_guild or target_guild.id != interaction.guild_id:
+            return False, "You can only send messages to channels within this Discord server."
+
+    # Verify bot permissions in target channel
+    if target_guild:
+        bot_perms = target_channel.permissions_for(target_guild.me)
+        if not bot_perms.send_messages:
+            return False, f"Cortex lacks `Send Messages` permission in <#{target_channel.id}>."
+        if embed_title and not bot_perms.embed_links:
+            return False, f"Cortex lacks `Embed Links` permission in <#{target_channel.id}>."
+
+    try:
+        clean_title = (embed_title or "").strip()
+        if clean_title:
+            # Send as clean Nexus Electric Cyan embed (up to 4096 chars per embed)
+            chunks = []
+            remaining = clean_body
+            while len(remaining) > 4000:
+                split_at = remaining.rfind("\n", 0, 4000)
+                if split_at == -1:
+                    split_at = 4000
+                chunks.append(remaining[:split_at].strip())
+                remaining = remaining[split_at:].strip()
+            if remaining:
+                chunks.append(remaining)
+
+            first_msg = None
+            for idx, chunk in enumerate(chunks):
+                embed = discord.Embed(
+                    title=clean_title if idx == 0 else f"{clean_title} (cont.)",
+                    description=chunk,
+                    color=discord.Color.from_rgb(50, 197, 232),
+                    timestamp=discord.utils.utcnow(),
+                )
+                embed.set_footer(text="Nexus Operations // Official Broadcast")
+                sent = await target_channel.send(embed=embed)
+                if first_msg is None:
+                    first_msg = sent
+            return True, f"Broadcast delivered to <#{target_channel.id}> ([Jump to message]({first_msg.jump_url}))."
+
+        # Plain text message: auto-chunk cleanly on newlines if > 2000 chars
+        chunks = []
+        remaining = clean_body
+        while len(remaining) > 1950:
+            split_at = remaining.rfind("\n", 0, 1950)
+            if split_at == -1:
+                split_at = 1950
+            chunks.append(remaining[:split_at].strip())
+            remaining = remaining[split_at:].strip()
+        if remaining:
+            chunks.append(remaining)
+
+        first_msg = None
+        for chunk in chunks:
+            sent = await target_channel.send(chunk)
+            if first_msg is None:
+                first_msg = sent
+        return True, f"Message delivered to <#{target_channel.id}> ([Jump to message]({first_msg.jump_url}))."
+    except Exception as e:
+        return False, f"Failed to send message: {e}"
+
+
+class MessageComposerModal(discord.ui.Modal, title="Send Message via Cortex"):
+    """Multi-line modal composer so officers/HCT can paste full changelogs with line breaks."""
+
+    embed_title = discord.ui.TextInput(
+        label="Optional Embed Title (leave blank for plain text)",
+        placeholder="e.g. NEXUS PLATFORM UPDATE — STAFF BRIEFING",
+        required=False,
+        max_length=200,
+    )
+    body = discord.ui.TextInput(
+        label="Message Content",
+        style=discord.TextStyle.paragraph,
+        placeholder="Paste your announcement or changelog here (full line breaks supported)...",
+        required=True,
+        max_length=4000,
+    )
+
+    def __init__(self, bot: commands.Bot, target_channel_id: Optional[str] = None, default_title: Optional[str] = None):
+        super().__init__()
+        self.bot = bot
+        self.target_channel_id = target_channel_id
+        if default_title:
+            self.embed_title.default = default_title
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != DEVELOPER_DISCORD_ID:
+            await interaction.response.send_message("This command is restricted to the platform developer.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, status_msg = await _deliver_bot_message(
+            bot=self.bot,
+            interaction=interaction,
+            target_channel_id=self.target_channel_id,
+            body=self.body.value,
+            embed_title=self.embed_title.value,
+        )
+        prefix = "Done: " if ok else "Error: "
+        await interaction.followup.send(f"{prefix}{status_msg}", ephemeral=True)
+
+
+async def _deliver_bot_message(
+    bot: commands.Bot,
+    interaction: discord.Interaction,
+    target_channel_id: Optional[str],
+    body: str,
+    embed_title: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Resolve channel, enforce guild boundary, and deliver a plain or embed message through Cortex."""
+    clean_body = (body or "").replace("\\n", "\n").strip()
+    if not clean_body:
+        return False, "Message body cannot be empty."
+
+    # Resolve target channel
+    target_channel = None
+    if target_channel_id:
+        digits = re.sub(r"\D", "", str(target_channel_id))
+        if not digits:
+            return False, f"Invalid channel ID: `{target_channel_id}`."
+        cid_int = int(digits)
+        target_channel = bot.get_channel(cid_int)
+        if target_channel is None:
+            try:
+                target_channel = await bot.fetch_channel(cid_int)
+            except Exception as e:
+                return False, f"Could not access channel `{cid_int}`: {e}"
+    else:
+        target_channel = interaction.channel
+
+    if not target_channel or not hasattr(target_channel, "send"):
+        return False, "Target channel is not a text-capable channel."
+
+    # Security: non-developers may only send to channels inside the same Discord server
+    target_guild = getattr(target_channel, "guild", None)
+    if interaction.user.id != DEVELOPER_DISCORD_ID:
+        if not target_guild or target_guild.id != interaction.guild_id:
+            return False, "You can only send messages to channels within this Discord server."
+
+    # Verify bot permissions in target channel
+    if target_guild:
+        bot_perms = target_channel.permissions_for(target_guild.me)
+        if not bot_perms.send_messages:
+            return False, f"Cortex lacks `Send Messages` permission in <#{target_channel.id}>."
+        if embed_title and not bot_perms.embed_links:
+            return False, f"Cortex lacks `Embed Links` permission in <#{target_channel.id}>."
+
+    try:
+        clean_title = (embed_title or "").strip()
+        if clean_title:
+            # Send as clean Nexus Electric Cyan embed (up to 4096 chars per embed)
+            chunks = []
+            remaining = clean_body
+            while len(remaining) > 4000:
+                split_at = remaining.rfind("\n", 0, 4000)
+                if split_at == -1:
+                    split_at = 4000
+                chunks.append(remaining[:split_at].strip())
+                remaining = remaining[split_at:].strip()
+            if remaining:
+                chunks.append(remaining)
+
+            first_msg = None
+            for idx, chunk in enumerate(chunks):
+                embed = discord.Embed(
+                    title=clean_title if idx == 0 else f"{clean_title} (cont.)",
+                    description=chunk,
+                    color=discord.Color.from_rgb(50, 197, 232),
+                    timestamp=discord.utils.utcnow(),
+                )
+                embed.set_footer(text="Nexus Operations // Official Broadcast")
+                sent = await target_channel.send(embed=embed)
+                if first_msg is None:
+                    first_msg = sent
+            return True, f"Broadcast delivered to <#{target_channel.id}> ([Jump to message]({first_msg.jump_url}))."
+
+        # Plain text message: auto-chunk cleanly on newlines if > 2000 chars
+        chunks = []
+        remaining = clean_body
+        while len(remaining) > 1950:
+            split_at = remaining.rfind("\n", 0, 1950)
+            if split_at == -1:
+                split_at = 1950
+            chunks.append(remaining[:split_at].strip())
+            remaining = remaining[split_at:].strip()
+        if remaining:
+            chunks.append(remaining)
+
+        first_msg = None
+        for chunk in chunks:
+            sent = await target_channel.send(chunk)
+            if first_msg is None:
+                first_msg = sent
+        return True, f"Message delivered to <#{target_channel.id}> ([Jump to message]({first_msg.jump_url}))."
+    except Exception as e:
+        return False, f"Failed to send message: {e}"
+
+
+class MessageComposerModal(discord.ui.Modal, title="Send Message via Cortex"):
+    """Multi-line modal composer so officers/HCT can paste full changelogs with line breaks."""
+
+    embed_title = discord.ui.TextInput(
+        label="Optional Embed Title (leave blank for plain text)",
+        placeholder="e.g. NEXUS PLATFORM UPDATE — STAFF BRIEFING",
+        required=False,
+        max_length=200,
+    )
+    body = discord.ui.TextInput(
+        label="Message Content",
+        style=discord.TextStyle.paragraph,
+        placeholder="Paste your announcement or changelog here (full line breaks supported)...",
+        required=True,
+        max_length=4000,
+    )
+
+    def __init__(self, bot: commands.Bot, target_channel_id: Optional[str] = None, default_title: Optional[str] = None):
+        super().__init__()
+        self.bot = bot
+        self.target_channel_id = target_channel_id
+        if default_title:
+            self.embed_title.default = default_title
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        ok, status_msg = await _deliver_bot_message(
+            bot=self.bot,
+            interaction=interaction,
+            target_channel_id=self.target_channel_id,
+            body=self.body.value,
+            embed_title=self.embed_title.value,
+        )
+        prefix = "Done: " if ok else "Error: "
+        await interaction.followup.send(f"{prefix}{status_msg}", ephemeral=True)
+
+
 class ConfirmActionView(discord.ui.View):
     """Interactive Confirm / Cancel button gate for destructive Discord operations."""
 
@@ -906,6 +1175,84 @@ class TFSystemCog(commands.Cog):
         if not await self.check_action_permission(handler, 'view_data'):
             return
         await self._handle_list_titles(handler, month=month)
+
+    @app_commands.command(name="message", description="Send a message or changelog through Cortex to a target channel (Developer only)")
+    @is_developer()
+    @app_commands.describe(
+        message="Message text (leave blank to open a multi-line composer modal for pasting changelogs)",
+        channel_id="Target channel ID or #channel mention (leave blank for current channel)",
+        embed_title="Optional title to format the message as a Nexus embed (up to 4096 chars)",
+    )
+    async def slash_message(
+        self,
+        interaction: discord.Interaction,
+        message: Optional[str] = None,
+        channel_id: Optional[str] = None,
+        embed_title: Optional[str] = None,
+    ):
+        if interaction.user.id != DEVELOPER_DISCORD_ID:
+            await interaction.response.send_message("This command is restricted to the platform developer.", ephemeral=True)
+            return
+
+        # If message text is omitted, open the multi-line Modal composer (ideal for changelogs)
+        if not message:
+            modal = MessageComposerModal(
+                bot=self.bot,
+                target_channel_id=channel_id,
+                default_title=embed_title,
+            )
+            await interaction.response.send_modal(modal)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        ok, status_msg = await _deliver_bot_message(
+            bot=self.bot,
+            interaction=interaction,
+            target_channel_id=channel_id,
+            body=message,
+            embed_title=embed_title,
+        )
+        prefix = "Done: " if ok else "Error: "
+        await interaction.followup.send(f"{prefix}{status_msg}", ephemeral=True)
+
+    @app_commands.command(name="message", description="Send a message or changelog through Cortex to a target channel (Developer only)")
+    @is_developer()
+    @app_commands.describe(
+        message="Message text (leave blank to open a multi-line composer modal for pasting changelogs)",
+        channel_id="Target channel ID or #channel mention (leave blank for current channel)",
+        embed_title="Optional title to format the message as a Nexus embed (up to 4096 chars)",
+    )
+    async def slash_message(
+        self,
+        interaction: discord.Interaction,
+        message: Optional[str] = None,
+        channel_id: Optional[str] = None,
+        embed_title: Optional[str] = None,
+    ):
+        if interaction.user.id != DEVELOPER_DISCORD_ID:
+            await interaction.response.send_message("This command is restricted to the platform developer.", ephemeral=True)
+            return
+
+        # If message text is omitted, open the multi-line Modal composer (ideal for changelogs)
+        if not message:
+            modal = MessageComposerModal(
+                bot=self.bot,
+                target_channel_id=channel_id,
+                default_title=embed_title,
+            )
+            await interaction.response.send_modal(modal)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        ok, status_msg = await _deliver_bot_message(
+            bot=self.bot,
+            interaction=interaction,
+            target_channel_id=channel_id,
+            body=message,
+            embed_title=embed_title,
+        )
+        prefix = "Done: " if ok else "Error: "
+        await interaction.followup.send(f"{prefix}{status_msg}", ephemeral=True)
 
     @app_commands.command(name="tenant", description="Verify the Nexus sector/tenant identified for this Discord server")
     @is_developer()
