@@ -36,14 +36,6 @@ class NexusBot(commands.Bot):
             import traceback
             traceback.print_exc()
 
-        # Load Mission Tracker cog if present
-        if os.path.exists(os.path.join(os.path.dirname(__file__), 'cogs', 'mission_tracking.py')):
-            try:
-                await self.load_extension('cogs.mission_tracking')
-                print("✓ Loaded Mission Tracker cog")
-            except Exception as e:
-                print(f"✗ Error loading Mission Tracker cog: {e}")
-
         try:
             synced = await self.tree.sync()
             print(f"✓ Synced {len(synced)} slash command(s)")

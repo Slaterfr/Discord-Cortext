@@ -619,6 +619,91 @@ class TFSystemAPI:
                 return act
         return None
 
+    async def get_titles(self, month: Optional[str] = None, guild_id: Optional[str] = None) -> Dict:
+        """Fetch live monthly & cycle title standings and persisted awards for this sector."""
+        params = {}
+        if month:
+            params['month'] = str(month).strip()
+        return await self._request('GET', '/titles', params=params or None, guild_id=guild_id)
+
+    async def get_member_by_discord_id(self, discord_id: str, guild_id: Optional[str] = None) -> Dict:
+        """Resolve an active sector operative linked to the given Discord User ID."""
+        return await self._request('GET', f'/members/by-discord-id/{discord_id}', guild_id=guild_id)
+
+    async def link_discord_account(
+        self,
+        discord_id: str,
+        roblox_username: str,
+        guild_id: Optional[str] = None,
+    ) -> Dict:
+        """Link a Discord User ID to an operative on this sector roster."""
+        return await self._request(
+            'POST',
+            '/members/link-discord',
+            json={'discord_id': str(discord_id), 'roblox_username': roblox_username.strip()},
+            guild_id=guild_id,
+        )
+
+    async def unlink_discord_account(self, discord_id: str, guild_id: Optional[str] = None) -> Dict:
+        """Unlink a Discord User ID from this sector."""
+        return await self._request('DELETE', f'/members/link-discord/{discord_id}', guild_id=guild_id)
+
+    async def bulk_log_members(
+        self,
+        member_names: List[str],
+        activity_type: str,
+        quantity: int = 1,
+        description: Optional[str] = None,
+        discord_user_id: Optional[str] = None,
+        logged_by: Optional[str] = None,
+        guild_id: Optional[str] = None,
+    ) -> Dict:
+        """Log an activity across multiple operatives in a single API call."""
+        payload = {
+            'member_names': member_names,
+            'activity_type': activity_type,
+            'quantity': quantity,
+        }
+        if description:
+            payload['description'] = description
+        if discord_user_id:
+            payload['discord_user_id'] = str(discord_user_id)
+        if logged_by:
+            payload['logged_by'] = logged_by
+        return await self._request('POST', '/activity/bulk', json=payload, guild_id=guild_id)
+
+    async def toggle_ia(
+        self,
+        member_id: int,
+        reason: str = 'Discord IA Toggle',
+        approved_by: str = 'Staff',
+        discord_user_id: Optional[str] = None,
+        guild_id: Optional[str] = None,
+    ) -> Dict:
+        """Toggle Inactivity Notice (IA) protection for a member."""
+        payload = {'reason': reason, 'approved_by': approved_by}
+        if discord_user_id:
+            payload['discord_user_id'] = str(discord_user_id)
+        return await self._request('POST', f'/members/{member_id}/ia', json=payload, guild_id=guild_id)
+
+    async def toggle_exempt(
+        self,
+        member_id: int,
+        reason: str = 'Discord Exemption Toggle',
+        approved_by: str = 'Staff',
+        discord_user_id: Optional[str] = None,
+        guild_id: Optional[str] = None,
+    ) -> Dict:
+        """Toggle AC Exemption for a member."""
+        payload = {'reason': reason, 'approved_by': approved_by}
+        if discord_user_id:
+            payload['discord_user_id'] = str(discord_user_id)
+        return await self._request('POST', f'/members/{member_id}/exempt', json=payload, guild_id=guild_id)
+
+    async def get_cycle_summary(self, guild_id: Optional[str] = None) -> Dict:
+        """Fetch active AC period compliance summary and top 5 leaders."""
+        return await self._request('GET', '/cycle', guild_id=guild_id)
+
     async def get_group_by_discord_id(self, discord_group_id: str) -> Dict:
         """
         Look up sector / group configuration by Discord Guild ID.

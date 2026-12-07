@@ -7,7 +7,9 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 import os
-from groq import Groq
+import re
+from typing import Optional, List
+from groq import AsyncGroq
 import json
 import asyncio
 from dotenv import load_dotenv
@@ -31,8 +33,8 @@ ALLOWED_GUILD_ID = os.getenv('ALLOWED_GUILD_ID')
 # Debug: Show which model is being used
 print(f"[TF Commands] Using Groq model: {GROQ_MODEL}")
 
-# Initialize Groq client
-groq_client = Groq(api_key=GROQ_API_KEY)
+# Initialize non-blocking AsyncGroq client
+groq_client = AsyncGroq(api_key=GROQ_API_KEY)
 
 # Initialize TF System API
 tf_api = TFSystemAPI(
@@ -185,18 +187,21 @@ Parse user commands and extract the intent and entities.
 
 Valid actions:
 - change_rank: Change a member's rank
-- get_member_info: Get information about a member
+- get_member_info: Get information about a member (omit member_name if user asks about themselves, e.g. "what is my rank")
 - list_members: List all members or filter by rank
 - add_member: Add a new member
 - remove_member: Remove a member
 - log_activity: Log one activity for a member (single entry)
-- bulk_log_activity: Log multiple activities of the same type for one member (quantity > 1)
+- bulk_log_activity: Log multiple activities for one member (quantity > 1) OR log an activity for multiple members at once (provide member_names array)
 - remove_activity: Remove the most-recent activity of a given type for a member (quantity = 1)
 - bulk_remove_activity: Remove multiple activities of the same type for a member (quantity > 1)
-- count_activities: Count how many activities of a type a member has
-- check_points: Check a member's current AC points and quota progress
+- count_activities: Count how many activities of a type a member has (omit member_name if user asks about themselves)
+- check_points: Check AC points and quota progress (omit member_name if user asks "my points" / "how many points do I have")
 - list_activities: List all valid activity types and their point values
 - list_quotas: List all rank quota requirements
+- list_titles: Show monthly and cycle title standings (optional "month" in YYYY-MM)
+- cycle_summary: Show the active AC cycle compliance summary, days left, and top leaders
+- check_tenant: Identify which Nexus sector/tenant this Discord server is linked to (e.g., "check tenant", "what sector is this", "identify sector", "tenant status")
 
 Activity Types and Points (live from system):
 {activities_text}
@@ -232,11 +237,11 @@ CRITICAL: Activity Type Spelling
 - "jct" or "joint combat" -> MUST map to "Joint Combat Training"
 - This is extremely important for the database to recognize the activity.
 
-IMPORTANT: Single vs Bulk Activity Logging
+IMPORTANT: Single vs Bulk Activity Logging (Single & Multi-Member)
 - When the user says "log a training for John" -> log_activity, quantity omitted
-- When the user says "log 4 trainings for John" or "log 4x training for John" -> bulk_log_activity, quantity: 4
-- When the user says "log 8 missions for Sarah" -> bulk_log_activity, quantity: 8
-- Rule: if a number > 1 is mentioned, use bulk_log_activity with that quantity.
+- When the user says "log 4 trainings for John" -> bulk_log_activity, member_name: "John", quantity: 4
+- When the user says "log a patrol for Alice, Bob, and Charlie" -> bulk_log_activity, member_names: ["Alice", "Bob", "Charlie"], activity_type: "Patrol", quantity: 1
+- Rule: if multiple members are named OR quantity > 1, use bulk_log_activity.
 - The "quantity" field is always an integer >= 1.
 
 IMPORTANT: Activity Removal Recognition
@@ -283,11 +288,14 @@ Respond ONLY with a JSON object in this format:
 {{
   "action": "action_name",
   "parameters": {{
-    "member_name": "extracted name",
+    "member_name": "extracted name or omit for self",
+    "member_names": ["optional list when logging for multiple operatives"],
     "new_rank": "rank name",
     "rank": "rank filter",
     "activity_type": "activity type",
     "quantity": 1,
+    "description": "optional notes",
+    "month": "optional YYYY-MM for list_titles",
     "period_only": false
   }},
   "confidence": 0.0-1.0
@@ -298,48 +306,88 @@ If you can't parse the command, set action to "unknown" and explain in a "reason
 
 async def parse_intent_with_groq(user_message: str) -> dict:
     """
-    Use Groq AI to parse user intent and extract entities
-    
-    Args:
-        user_message: The user's natural language command
-    
-    Returns:
-        dict: Parsed intent with action, parameters, etc.
+    Use AsyncGroq AI with strict JSON mode to parse user intent without blocking the event loop.
     """
     system_prompt = await build_dynamic_system_prompt()
-
+    safe_message = (user_message or "").strip()[:500]
 
     try:
-        completion = groq_client.chat.completions.create(
-            model=GROQ_MODEL,  # Use model from environment variable
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message}
-            ],
-            temperature=0.1,
-            max_tokens=500
+        completion = await asyncio.wait_for(
+            groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": safe_message},
+                ],
+                temperature=0.1,
+                max_tokens=500,
+                response_format={"type": "json_object"},
+            ),
+            timeout=12.0,
         )
-        
-        response_text = completion.choices[0].message.content
-        
-        # Extract JSON from response (in case there's extra text)
+
+        response_text = (completion.choices[0].message.content or "").strip()
         json_start = response_text.find('{')
         json_end = response_text.rfind('}') + 1
         if json_start != -1 and json_end != 0:
             response_text = response_text[json_start:json_end]
-        
+
         intent = json.loads(response_text)
+        if not isinstance(intent, dict):
+            return {"action": "unknown", "reason": "Unexpected parser response.", "confidence": 0.0}
+        intent.setdefault("parameters", {})
         return intent
-        
-    except Exception as e:
-        # Log the error for debugging but don't expose technical details to users
-        print(f"Error parsing intent with Groq: {e}")
+
+    except asyncio.TimeoutError:
+        print("[TF Commands] Groq request timed out after 12s")
         return {
-            "action": "unknown",
-            "reason": "I had trouble understanding that command",
-            "confidence": 0.0
+            "action": "parser_error",
+            "reason": "The AI command parser timed out. Try again or use a direct slash command like `/points`, `/log`, `/bulk_log`, `/titles`, or `/cycle`.",
+            "confidence": 0.0,
+        }
+    except Exception as e:
+        err_str = str(e)
+        print(f"Error parsing intent with Groq: {err_str}")
+        if "429" in err_str or "rate_limit" in err_str.lower():
+            reason = "The AI parser is temporarily rate-limited. Use direct slash commands (`/points`, `/log`, `/bulk_log`, `/titles`, `/cycle`) immediately."
+        else:
+            reason = "The AI command parser is temporarily unavailable. Try a direct slash command (`/points`, `/log`, `/titles`, `/cycle`)."
+        return {
+            "action": "parser_error",
+            "reason": reason,
+            "confidence": 0.0,
         }
 
+
+class ConfirmActionView(discord.ui.View):
+    """Interactive Confirm / Cancel button gate for destructive Discord operations."""
+
+    def __init__(self, author_id: int, timeout: float = 30.0):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.confirmed: Optional[bool] = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("❌ Only the officer who initiated this action can confirm or cancel it.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger, emoji="✅")
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.confirmed = True
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(view=self)
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️")
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.confirmed = False
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(content="🚫 Action cancelled.", view=self)
+        self.stop()
 
 
 class ResponseHandler:
@@ -348,13 +396,18 @@ class ResponseHandler:
         self.context = context
         self.is_interaction = is_interaction
 
-    async def send(self, content=None, embed=None):
+    async def send(self, content=None, embed=None, view=None):
+        kwargs = {}
+        if content is not None:
+            kwargs["content"] = content
+        if embed is not None:
+            kwargs["embed"] = embed
+        if view is not None:
+            kwargs["view"] = view
+
         if self.is_interaction:
-            # For interactions, use followup (assumes defer was called)
-            await self.context.followup.send(content=content, embed=embed)
-        else:
-            # For messages, use channel.send
-            await self.context.channel.send(content=content, embed=embed)
+            return await self.context.followup.send(**kwargs)
+        return await self.context.channel.send(**kwargs)
 
     @property
     def user(self):
@@ -518,6 +571,276 @@ class TFSystemCog(commands.Cog):
                     print(f"Error in on_message handler: {e}")
                     traceback.print_exc()
 
+    async def _resolve_member(self, handler: ResponseHandler, member_name: Optional[str] = None, allow_self: bool = True):
+        """
+        Resolve a member dict from:
+        1. Explicit Discord mention (<@123456> / <@!123456>) via /members/by-discord-id or guild nickname
+        2. Self query (None, '', 'me', 'my', 'self', 'myself') via linked Discord ID -> nickname/username fallback
+        3. Standard username search via tf_api.find_member_by_name
+        Returns (member_dict_or_None, error_message_or_None, tip_note_or_None)
+        """
+        raw = (member_name or "").strip()
+        is_self = (not raw) or (raw.lower() in ("me", "my", "self", "myself", "i"))
+
+        # A. Discord mention resolution (<@12345> or <@!12345>)
+        mention_match = re.fullmatch(r"<@!?(\d+)>", raw)
+        if mention_match:
+            mentioned_id = mention_match.group(1)
+            res = await tf_api.get_member_by_discord_id(mentioned_id, guild_id=handler.guild_id)
+            if res.get("success") and res.get("member"):
+                return res["member"], None, None
+            # Fallback to guild member nickname/username if available
+            guild = handler.guild
+            if guild:
+                g_mem = guild.get_member(int(mentioned_id))
+                if g_mem:
+                    for cand in [re.sub(r"^\[[^\]]+\]\s*", "", g_mem.display_name or "").strip(), g_mem.name]:
+                        if cand:
+                            found = await tf_api.find_member_by_name(cand)
+                            if found:
+                                return found, None, None
+            return None, f"❌ Could not resolve <@{mentioned_id}> on this sector roster. Have them run `/link <roblox_username>`.", None
+
+        # B. Self-query resolution
+        if is_self:
+            if not allow_self:
+                return None, "❌ Please specify an operative username.", None
+            res = await tf_api.get_member_by_discord_id(str(handler.user.id), guild_id=handler.guild_id)
+            if res.get("success") and res.get("member"):
+                return res["member"], None, None
+
+            # Fallback: try stripping [Rank] prefix from server nickname, then Discord username
+            candidates = []
+            disp = getattr(handler.user, "display_name", "") or ""
+            stripped_disp = re.sub(r"^\[[^\]]+\]\s*", "", disp).strip()
+            if stripped_disp:
+                candidates.append(stripped_disp)
+            if getattr(handler.user, "name", None):
+                candidates.append(handler.user.name)
+
+            for cand in candidates:
+                search_res = await tf_api.search_member(cand)
+                if search_res.get("success"):
+                    exact = [
+                        m for m in search_res.get("matches", [])
+                        if (m.get("roblox_username") or "").lower() == cand.lower()
+                        or (m.get("discord_username") or "").lower() == cand.lower()
+                    ]
+                    if len(exact) == 1:
+                        tip = f"💡 *Matched via nickname `{cand}` — run `/link {exact[0].get('roblox_username') or exact[0].get('discord_username')}` to save permanently.*"
+                        return exact[0], None, tip
+
+            return (
+                None,
+                "❌ Your Discord account isn't linked to a sector operative yet. Run `/link <your_roblox_username>` to enable self-queries like `/points` and \"how many points do I have\"!",
+                None,
+            )
+
+        # C. Standard username lookup
+        member = await tf_api.find_member_by_name(raw)
+        if not member:
+            return None, f"❌ Could not find operative **{raw}** on this sector roster.", None
+        return member, None, None
+
+    async def _activity_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> List[app_commands.Choice[str]]:
+        """Autocomplete active sector activity types dynamically for /log and /bulk_log."""
+        try:
+            guild_id_str = str(interaction.guild_id) if interaction.guild_id else None
+            if not guild_id_str:
+                return []
+            acts = await tf_api.get_activity_types(guild_id=guild_id_str)
+            q = (current or "").lower()
+            choices = []
+            for a in acts:
+                name = a.get("name", "")
+                if q in name.lower():
+                    pts = a.get("points", 0)
+                    pts_str = f"{int(pts)}" if pts == int(pts) else f"{pts}"
+                    choices.append(app_commands.Choice(name=f"{name} ({pts_str} pts)", value=name))
+                if len(choices) >= 25:
+                    break
+            return choices
+        except Exception:
+            return []
+
+    @app_commands.command(name="link", description="Link your Discord account to your Roblox operative profile")
+    @app_commands.describe(roblox_username="Your exact Roblox or roster username in this sector")
+    async def slash_link(self, interaction: discord.Interaction, roblox_username: str):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        res = await tf_api.link_discord_account(
+            discord_id=str(interaction.user.id),
+            roblox_username=roblox_username,
+            guild_id=str(interaction.guild_id),
+        )
+        if res.get("success") and res.get("member"):
+            m = res["member"]
+            await interaction.followup.send(
+                f"✅ Linked your Discord account to **{m.get('roblox_username') or m.get('discord_username')}** (`{m.get('current_rank')}`). "
+                f"You can now run `/points`, `/whoami`, and `@Cortex how many points do I have`!",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(f"❌ {res.get('message', 'Could not link account.')}", ephemeral=True)
+
+    @app_commands.command(name="unlink", description="Unlink your Discord account from this sector")
+    async def slash_unlink(self, interaction: discord.Interaction):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        res = await tf_api.unlink_discord_account(str(interaction.user.id), guild_id=str(interaction.guild_id))
+        if res.get("success"):
+            await interaction.followup.send("✅ Your Discord account has been unlinked from this sector.", ephemeral=True)
+        else:
+            await interaction.followup.send(f"ℹ️ {res.get('message', 'Account is not linked.')}", ephemeral=True)
+
+    @app_commands.command(name="whoami", description="View your linked operative profile, rank, and earned titles")
+    async def slash_whoami(self, interaction: discord.Interaction):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        handler = ResponseHandler(interaction, is_interaction=True)
+        await self._handle_get_member_info(handler, {"member_name": None})
+
+    @app_commands.command(name="points", description="Check AC points and quota progress (defaults to yourself)")
+    @app_commands.describe(member="Optional operative username or @mention (leave blank for your own points)")
+    async def slash_points(self, interaction: discord.Interaction, member: Optional[str] = None):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        handler = ResponseHandler(interaction, is_interaction=True)
+        if not await self.check_action_permission(handler, 'view_data'):
+            return
+        await self._handle_check_points(handler, {"member_name": member})
+
+    @app_commands.command(name="log", description="Log an operational activity for a member")
+    @app_commands.describe(
+        member="Operative username or @mention",
+        activity="Activity type configured for this sector",
+        quantity="Number of entries to log (default 1)",
+        notes="Optional notes or citation",
+    )
+    @app_commands.autocomplete(activity=_activity_autocomplete)
+    async def slash_log(
+        self,
+        interaction: discord.Interaction,
+        member: str,
+        activity: str,
+        quantity: int = 1,
+        notes: Optional[str] = None,
+    ):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        handler = ResponseHandler(interaction, is_interaction=True)
+        if not await self.check_action_permission(handler, 'log_activity'):
+            return
+        await self._handle_log_activity(handler, {
+            "member_name": member,
+            "activity_type": activity,
+            "quantity": quantity,
+            "description": notes,
+        })
+
+    @app_commands.command(name="bulk_log", description="Log an activity for multiple operatives at once (comma or space separated)")
+    @app_commands.describe(
+        activity="Activity type configured for this sector",
+        members="Comma- or space-separated usernames or @mentions (e.g. Alice, Bob, Charlie)",
+        quantity="Entries per operative (default 1)",
+        notes="Optional event notes",
+    )
+    @app_commands.autocomplete(activity=_activity_autocomplete)
+    async def slash_bulk_log(
+        self,
+        interaction: discord.Interaction,
+        activity: str,
+        members: str,
+        quantity: int = 1,
+        notes: Optional[str] = None,
+    ):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        handler = ResponseHandler(interaction, is_interaction=True)
+        if not await self.check_action_permission(handler, 'log_activity'):
+            return
+        raw_names = [tok.strip() for tok in re.split(r"[,\n;]+|\s+", members) if tok.strip()]
+        await self._handle_multi_member_bulk_log(handler, raw_names, activity, quantity=quantity, description=notes)
+
+    @app_commands.command(name="cycle", description="View the active AC cycle compliance summary and top 5 leaders")
+    async def slash_cycle(self, interaction: discord.Interaction):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        handler = ResponseHandler(interaction, is_interaction=True)
+        if not await self.check_action_permission(handler, 'view_data'):
+            return
+        await self._handle_cycle_summary(handler)
+
+    @app_commands.command(name="ia", description="Toggle Inactivity Notice (IA) protection for an operative (HCT / AC Mgmt)")
+    @app_commands.describe(member="Operative username or @mention", reason="Optional IA reason")
+    async def slash_ia(self, interaction: discord.Interaction, member: str, reason: Optional[str] = None):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        handler = ResponseHandler(interaction, is_interaction=True)
+        if not await self.check_action_permission(handler, 'manage_ac'):
+            return
+        mem, err, _ = await self._resolve_member(handler, member, allow_self=False)
+        if err:
+            await handler.send(err)
+            return
+        res = await tf_api.toggle_ia(
+            member_id=mem["id"],
+            reason=reason or f"IA toggled via Discord by {handler.user.name}",
+            approved_by=handler.user.name,
+            discord_user_id=str(handler.user.id),
+            guild_id=handler.guild_id,
+        )
+        if res.get("success"):
+            state = "🛡️ **IA Protection ENABLED**" if res.get("is_ia") else "🔓 **IA Protection REMOVED**"
+            await handler.send(f"{state} for **{mem.get('discord_username') or mem.get('roblox_username')}**.")
+        else:
+            await handler.send(f"❌ {res.get('message', 'Failed to toggle IA status.')}")
+
+    @app_commands.command(name="exempt", description="Toggle AC Exemption for an operative (HCT / AC Mgmt)")
+    @app_commands.describe(member="Operative username or @mention", reason="Optional exemption reason")
+    async def slash_exempt(self, interaction: discord.Interaction, member: str, reason: Optional[str] = None):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        handler = ResponseHandler(interaction, is_interaction=True)
+        if not await self.check_action_permission(handler, 'manage_ac'):
+            return
+        mem, err, _ = await self._resolve_member(handler, member, allow_self=False)
+        if err:
+            await handler.send(err)
+            return
+        res = await tf_api.toggle_exempt(
+            member_id=mem["id"],
+            reason=reason or f"Exemption toggled via Discord by {handler.user.name}",
+            approved_by=handler.user.name,
+            discord_user_id=str(handler.user.id),
+            guild_id=handler.guild_id,
+        )
+        if res.get("success"):
+            state = "⭐ **AC Exemption ENABLED**" if res.get("is_exempt") else "🔓 **AC Exemption REMOVED**"
+            await handler.send(f"{state} for **{mem.get('discord_username') or mem.get('roblox_username')}**.")
+        else:
+            await handler.send(f"❌ {res.get('message', 'Failed to toggle exemption.')}")
+
     @app_commands.command(name="tf", description="Natural language sector management command")
     async def tf_command(self, interaction: discord.Interaction, command: str):
         if not await self._resolve_guild_access(interaction.guild_id):
@@ -561,19 +884,35 @@ class TFSystemCog(commands.Cog):
             return
         await self._handle_list_quotas(handler)
 
-    @app_commands.command(name="tenant", description="Verify the Nexus sector/tenant identified for this Discord server (Developer only)")
+    @app_commands.command(name="titles", description="View monthly & cycle title accolade standings")
+    @app_commands.describe(month="Optional calendar month in YYYY-MM format (defaults to current month)")
+    async def slash_titles(self, interaction: discord.Interaction, month: Optional[str] = None):
+        if not await self._resolve_guild_access(interaction.guild_id):
+            await interaction.response.send_message(
+                "❌ This bot is restricted to configured sector servers.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.defer()
+        handler = ResponseHandler(interaction, is_interaction=True)
+        if not await self.check_action_permission(handler, 'view_data'):
+            return
+        await self._handle_list_titles(handler, month=month)
+
+    @app_commands.command(name="tenant", description="Verify the Nexus sector/tenant identified for this Discord server")
     @is_developer()
     async def slash_tenant(self, interaction: discord.Interaction):
-        """Slash command to verify the active multi-tenant sector mapped to this Discord server."""
-        await interaction.response.defer(ephemeral=True)
+        """Slash command to verify the active multi-tenant sector mapped to this Discord server (visible to channel)."""
+        await interaction.response.defer(ephemeral=False)
         handler = ResponseHandler(interaction, is_interaction=True)
         await self._handle_check_tenant(handler)
 
-    @app_commands.command(name="sector", description="Verify the Nexus sector/tenant identified for this Discord server (Developer only)")
+    @app_commands.command(name="sector", description="Verify the Nexus sector/tenant identified for this Discord server")
     @is_developer()
     async def slash_sector(self, interaction: discord.Interaction):
-        """Alias for /tenant command"""
-        await interaction.response.defer(ephemeral=True)
+        """Alias for /tenant command (visible to channel)."""
+        await interaction.response.defer(ephemeral=False)
         handler = ResponseHandler(interaction, is_interaction=True)
         await self._handle_check_tenant(handler)
 
@@ -608,7 +947,7 @@ class TFSystemCog(commands.Cog):
             embed = discord.Embed(
                 title=f"🛡️ Nexus Sector Identified: {group_name}",
                 description=f"This Discord server is officially registered and routed to **Sector {group_id}**.",
-                color=discord.Color.from_rgb(168, 85, 247),
+                color=discord.Color.from_rgb(50, 197, 232),
                 timestamp=discord.utils.utcnow()
             )
             embed.add_field(name="🏛️ Sector Name", value=f"**{group_name}**", inline=True)
@@ -670,9 +1009,13 @@ class TFSystemCog(commands.Cog):
             # Parse intent using Groq
             intent = await parse_intent_with_groq(command_text)
             
-            if intent['action'] == 'unknown':
+            if intent.get('action') == 'parser_error':
+                await handler.send(f"⚠️ {intent.get('reason', 'The command parser is temporarily unavailable.')}")
+                return
+
+            if intent.get('action') == 'unknown':
                 # Just return a simple error message instead of chatting
-                await handler.send("❌ I didn't understand that command. Try rephrasing you request, or contacting a General for support.")
+                await handler.send("❌ I didn't understand that command. Try rephrasing your request, or use `/points`, `/log`, `/bulk_log`, `/titles`, or `/cycle`.")
                 return
             
             # Execute based on action using dynamic sector rank permissions
@@ -690,6 +1033,8 @@ class TFSystemCog(commands.Cog):
                 'check_points': 'view_data',
                 'list_activities': 'view_data',
                 'list_quotas': 'view_data',
+                'list_titles': 'view_data',
+                'cycle_summary': 'view_data',
             }
 
             required_perm = action_perm_map.get(intent['action'])
@@ -758,6 +1103,12 @@ class TFSystemCog(commands.Cog):
 
             elif intent['action'] == 'list_quotas':
                 await self._handle_list_quotas(handler)
+
+            elif intent['action'] in ['list_titles', 'titles', 'title_standings']:
+                await self._handle_list_titles(handler, month=intent.get('parameters', {}).get('month'))
+
+            elif intent['action'] in ['cycle_summary', 'cycle']:
+                await self._handle_cycle_summary(handler)
 
             elif intent['action'] in ['check_tenant', 'tenant', 'sector']:
                 await self._handle_check_tenant(handler)
@@ -828,48 +1179,50 @@ class TFSystemCog(commands.Cog):
             )
     
     async def _handle_get_member_info(self, handler: ResponseHandler, params: dict):
-        """Handle member info requests"""
+        """Handle member info requests (supports self-queries via /link and @mentions)."""
         member_name = params.get('member_name')
-        
-        if not member_name:
-            await handler.send("❌ I need a member name.")
+        member, err, tip = await self._resolve_member(handler, member_name, allow_self=True)
+        if err:
+            await handler.send(err)
             return
-        
-        # Search for member
-        member = await tf_api.find_member_by_name(member_name)
-        
-        if not member:
-            await handler.send(
-                f"❌ Could not find member **{member_name}**"
-            )
-            return
-        
+
         # Get detailed info
         detailed_info = await tf_api.get_member(member['id'])
-        
+
         if detailed_info.get('success'):
             member_data = detailed_info['member']
-            
+
             embed = discord.Embed(
-                title=f"📊 Member Info: {member_data['discord_username']}",
-                color=discord.Color.blue()
+                title=f"📊 Operative Profile: {member_data['discord_username']}",
+                color=discord.Color.from_rgb(50, 197, 232),
             )
             embed.add_field(name="Discord", value=member_data['discord_username'], inline=True)
             embed.add_field(name="Roblox", value=member_data.get('roblox_username') or 'Not set', inline=True)
             embed.add_field(name="Current Rank", value=member_data['current_rank'], inline=True)
-            embed.add_field(name="System join Date", 
-                          value=member_data.get('join_date', 'Unknown')[:10] if member_data.get('join_date') else 'Unknown',
-                          inline=True)
-            
-            # Add recent activities
+            embed.add_field(
+                name="Join Date",
+                value=member_data.get('join_date', 'Unknown')[:10] if member_data.get('join_date') else 'Unknown',
+                inline=True,
+            )
+            embed.add_field(
+                name="Discord Link",
+                value=f"<@{member_data['discord_id']}>" if member_data.get('discord_id') else "Unlinked (`/link`)",
+                inline=True,
+            )
+
+            earned_titles = member_data.get('earned_titles') or []
+            if earned_titles:
+                titles_str = ", ".join(f"**@{t['title_name']}** ({t['month_key']})" for t in earned_titles[:6])
+                embed.add_field(name="🏆 Earned Title Accolades", value=titles_str, inline=False)
+
             if member_data.get('recent_activities'):
                 activities_text = "\n".join([
                     f"• {a['type']} ({a['points']} pts) - {a['date'][:10] if a.get('date') else 'N/A'}"
                     for a in member_data['recent_activities'][:5]
                 ])
                 embed.add_field(name="Recent Activities", value=activities_text or "None", inline=False)
-            
-            await handler.send(embed=embed)
+
+            await handler.send(content=tip, embed=embed)
         else:
             await handler.send(
                 f"❌ Failed to get member info: {detailed_info.get('message')}"
@@ -957,50 +1310,44 @@ class TFSystemCog(commands.Cog):
             )
     
     async def _handle_remove_member(self, handler: ResponseHandler, params: dict):
-        """Handle remove member requests"""
+        """Handle remove member requests with interactive Confirm/Cancel safety gate."""
         member_name = params.get('member_name')
-        
-        if not member_name:
-            await handler.send("❌ I need a member name.")
+        member, err, _ = await self._resolve_member(handler, member_name, allow_self=False)
+        if err:
+            await handler.send(err)
             return
-        
-        # Find member first
-        member = await tf_api.find_member_by_name(member_name)
-        
-        if not member:
-            await handler.send(
-                f"❌ Could not find member **{member_name}**"
-            )
+
+        display = member.get('discord_username') or member.get('roblox_username') or member_name
+        view = ConfirmActionView(author_id=handler.user.id, timeout=30.0)
+        await handler.send(
+            f"⚠️ Confirm removal of **{display}** (`{member.get('current_rank', 'Unknown')}`) from the active sector roster?",
+            view=view,
+        )
+        await view.wait()
+        if not view.confirmed:
+            if view.confirmed is None:
+                await handler.send("⏱️ Confirmation timed out. No changes were made.")
             return
-        
-        # Remove member
+
         result = await tf_api.remove_member(
             member_id=member['id'],
             discord_user_id=str(handler.user.id)
         )
-        
+
         if result.get('success'):
-            await handler.send(
-                f"✅ Successfully removed **{member_name}** from the system."
-            )
+            await handler.send(f"✅ Successfully removed **{display}** from the sector roster.")
         else:
-            await handler.send(
-                f"❌ Failed to remove member: {result.get('message')}"
-            )
-    
+            await handler.send(f"❌ Failed to remove member: {result.get('message')}")
+
     async def _handle_log_activity(self, handler: ResponseHandler, params: dict):
-        """Handle single activity log requests"""
+        """Handle single activity log requests (supports @mentions)."""
         member_name = params.get('member_name')
         activity_type = params.get('activity_type')
         description = params.get('description')
-        # Honour an explicit quantity from Groq even in this handler.
-        # Use `or 1` so that Groq returning null/None is treated the same as omitting the field.
         quantity = int(params.get('quantity') or 1)
-        
+
         if not member_name or not activity_type:
-            await handler.send(
-                "❌ I need both a member name and an activity type."
-            )
+            await handler.send("❌ I need both a member name and an activity type.")
             return
 
         if quantity > 200:
@@ -1009,13 +1356,11 @@ class TFSystemCog(commands.Cog):
                 f"Please split them into smaller batches."
             )
             return
-        member = await tf_api.find_member_by_name(member_name)
-        
-        if not member:
-            await handler.send(
-                f"❌ Could not find member **{member_name}**"
-            )
+        member, err, _ = await self._resolve_member(handler, member_name, allow_self=False)
+        if err:
+            await handler.send(err)
             return
+        display_name = member.get('discord_username') or member.get('roblox_username') or member_name
         
         # Log activity
         try:
@@ -1043,7 +1388,7 @@ class TFSystemCog(commands.Cog):
 
                 qty_str = f" (x{quantity})" if quantity > 1 else ""
                 await handler.send(
-                    f"✅ Logged {activity_type}{qty_str} ({points_str} pts) for **{member_name}**, "
+                    f"✅ Logged {activity_type}{qty_str} ({points_str} pts) for **{display_name}**, "
                     f"they now have {total_str}/{quota_str} points."
                 )
             else:
@@ -1054,11 +1399,123 @@ class TFSystemCog(commands.Cog):
             await handler.send(f"❌ Error processing log response: {str(e)}")
             print(f"Full result: {locals().get('result', 'No result')}")
 
+    async def _handle_multi_member_bulk_log(
+        self,
+        handler: ResponseHandler,
+        raw_names: List[str],
+        activity_type: str,
+        quantity: int = 1,
+        description: Optional[str] = None,
+    ):
+        """Log an activity across multiple operatives in a single consolidated API call."""
+        if not raw_names or not activity_type:
+            await handler.send("❌ Provide an activity type and at least one operative username.")
+            return
+
+        # Pre-resolve any <@user_id> Discord mentions to usernames
+        resolved_names = []
+        for token in raw_names:
+            m_match = re.fullmatch(r"<@!?(\d+)>", token.strip())
+            if m_match:
+                uid = m_match.group(1)
+                lk = await tf_api.get_member_by_discord_id(uid, guild_id=handler.guild_id)
+                if lk.get("success") and lk.get("member"):
+                    resolved_names.append(lk["member"].get("roblox_username") or lk["member"].get("discord_username"))
+                    continue
+                if handler.guild:
+                    gm = handler.guild.get_member(int(uid))
+                    if gm:
+                        resolved_names.append(re.sub(r"^\[[^\]]+\]\s*", "", gm.display_name or "").strip() or gm.name)
+                        continue
+            resolved_names.append(token.strip())
+
+        res = await tf_api.bulk_log_members(
+            member_names=resolved_names,
+            activity_type=activity_type,
+            quantity=max(1, min(50, int(quantity or 1))),
+            description=description or f"{activity_type} bulk-logged via Discord",
+            discord_user_id=str(handler.user.id),
+            logged_by=handler.user.name,
+            guild_id=handler.guild_id,
+        )
+
+        if not res.get("success"):
+            await handler.send(f"❌ Bulk log failed: {res.get('message', 'Unknown API error')}")
+            return
+
+        succeeded = res.get("succeeded", [])
+        failed = res.get("failed", [])
+        act_name = res.get("activity_type", activity_type)
+        qty_tag = f" (x{res.get('quantity', quantity)})" if res.get("quantity", quantity) > 1 else ""
+
+        embed = discord.Embed(
+            title=f"✅ Bulk Activity Logged: {act_name}{qty_tag}",
+            color=discord.Color.from_rgb(56, 201, 138) if succeeded else discord.Color.orange(),
+        )
+        if succeeded:
+            ok_lines = "\n".join(
+                f"• **{s['name']}** (+{s['points_added']} pts → `{s['total_points']}/{s['quota']}`)"
+                for s in succeeded[:20]
+            )
+            if len(succeeded) > 20:
+                ok_lines += f"\n*...and {len(succeeded) - 20} more*"
+            embed.add_field(name=f"Logged ({len(succeeded)})", value=ok_lines, inline=False)
+
+        if failed:
+            fail_lines = "\n".join(f"• `{f['query']}` — {f['reason']}" for f in failed[:10])
+            embed.add_field(name=f"Skipped / Not Found ({len(failed)})", value=fail_lines, inline=False)
+
+        embed.set_footer(text=f"Logged by {handler.user.name}")
+        await handler.send(embed=embed)
+
+    async def _handle_cycle_summary(self, handler: ResponseHandler):
+        """Display active AC cycle telemetry, compliance stats, and top 5 leaders."""
+        res = await tf_api.get_cycle_summary(guild_id=handler.guild_id)
+        if not res.get("success"):
+            await handler.send(f"ℹ️ {res.get('message', 'No active AC cycle found.')}")
+            return
+
+        period = res.get("period", {})
+        summary = res.get("summary", {})
+        leaders = res.get("top_leaders", [])
+
+        embed = discord.Embed(
+            title=f"📡 AC Cycle Telemetry — {period.get('name', 'Active Cycle')}",
+            description=(
+                f"Window: `{period.get('start_date')}` → `{period.get('end_date')}` "
+                f"(**{period.get('days_remaining', 0)}d** remaining)"
+            ),
+            color=discord.Color.from_rgb(50, 197, 232),
+        )
+        embed.add_field(name="Pass Rate", value=f"**{summary.get('pass_rate', 0)}%**", inline=True)
+        embed.add_field(name="Passed", value=f"✅ `{summary.get('passed', 0)}`", inline=True)
+        embed.add_field(name="Protected (IA/Ex)", value=f"🛡️ `{summary.get('protected', 0)}`", inline=True)
+        embed.add_field(name="In Progress", value=f"⏳ `{summary.get('in_progress', 0)}`", inline=True)
+        embed.add_field(name="At Risk (<50%)", value=f"⚠️ `{summary.get('at_risk', 0)}`", inline=True)
+        embed.add_field(name="Tracked", value=f"👥 `{summary.get('total', 0)}`", inline=True)
+
+        if leaders:
+            lb_text = "\n".join(
+                f"`#{i}` **{l['name']}** ({l['rank']}) — `{l['points']}/{l['quota']} pts` ({l['percentage']}%)"
+                for i, l in enumerate(leaders, start=1)
+            )
+            embed.add_field(name="Top 5 Cycle Leaders", value=lb_text, inline=False)
+
+        await handler.send(embed=embed)
+
     async def _handle_bulk_log_activity(self, handler: ResponseHandler, params: dict):
-        """Handle bulk activity log requests (quantity > 1)."""
-        member_name = params.get('member_name')
+        """Handle bulk activity log requests (multi-member list OR single-member quantity > 1)."""
+        member_names = params.get('member_names')
         activity_type = params.get('activity_type')
         description = params.get('description')
+
+        # Multi-member event logging (e.g. "log patrol for Alice, Bob, Charlie")
+        if isinstance(member_names, list) and len(member_names) > 0:
+            qty = max(1, int(params.get('quantity') or 1))
+            await self._handle_multi_member_bulk_log(handler, member_names, activity_type, quantity=qty, description=description)
+            return
+
+        member_name = params.get('member_name')
         quantity = max(1, int(params.get('quantity') or 2))
 
         if not member_name or not activity_type:
@@ -1072,11 +1529,11 @@ class TFSystemCog(commands.Cog):
             )
             return
 
-        # Find member
-        member = await tf_api.find_member_by_name(member_name)
-        if not member:
-            await handler.send(f"❌ Could not find member **{member_name}**")
+        member, err, _ = await self._resolve_member(handler, member_name, allow_self=False)
+        if err:
+            await handler.send(err)
             return
+        member_name = member.get('discord_username') or member.get('roblox_username') or member_name
 
         try:
             result = await tf_api.log_activity(
@@ -1208,19 +1665,16 @@ class TFSystemCog(commands.Cog):
             print(f"Full result: {locals().get('result', 'No result')}")
 
     async def _handle_count_activities(self, handler: ResponseHandler, params: dict):
-        """Handle count activities by type requests."""
+        """Handle count activities by type requests (supports self-queries via /link and @mentions)."""
         member_name = params.get('member_name')
         activity_type = params.get('activity_type')  # None = show all types
         period_only = bool(params.get('period_only', False))
 
-        if not member_name:
-            await handler.send("❌ I need a member name to count activities.")
+        member, err, _ = await self._resolve_member(handler, member_name, allow_self=True)
+        if err:
+            await handler.send(err)
             return
-
-        member = await tf_api.find_member_by_name(member_name)
-        if not member:
-            await handler.send(f"❌ Could not find member **{member_name}**")
-            return
+        member_name = member.get('discord_username') or member.get('roblox_username') or member_name or 'Operative'
 
         try:
             result = await tf_api.count_activities_by_type(
@@ -1261,67 +1715,124 @@ class TFSystemCog(commands.Cog):
 
 
     async def _handle_check_points(self, handler: ResponseHandler, params: dict):
-        """Handle check points requests"""
+        """Handle check points requests (supports self-queries via /link and @mentions)."""
         member_name = params.get('member_name')
-        
-        # If no member name specified, we can't check points (would need Discord ID mapping)
-        if not member_name:
-            await handler.send(
-                "❌ I need a member name to check points. (Note: Checking your own points requires staff implementation)"
-            )
+        member, err, tip = await self._resolve_member(handler, member_name, allow_self=True)
+        if err:
+            await handler.send(err)
             return
-        
-        # Find member
-        member = await tf_api.find_member_by_name(member_name)
-        
-        if not member:
-            await handler.send(
-                f"❌ Could not find member **{member_name}**"
-            )
-            return
-        
+
+        display_name = member.get('discord_username') or member.get('roblox_username') or member_name or 'Operative'
+
         # Get member's current points
         try:
             result = await tf_api.get_member_points(member['id'])
-            
+
             if result.get('success'):
                 points_data = result.get('points', {})
                 total_points = points_data.get('total_points', 0)
                 quota = points_data.get('quota', 0)
                 percentage = points_data.get('percentage', 0)
-                
-                # Format points (remove .0 if integer)
+                period_name = points_data.get('period_name') or 'Active Cycle'
+                status_label = points_data.get('status')
+                is_protected = points_data.get('is_protected', False)
+                is_exempt = points_data.get('is_exempt', False)
+
                 total_str = f"{int(total_points)}" if isinstance(total_points, (int, float)) and total_points == int(total_points) else f"{total_points}"
                 quota_str = f"{int(quota)}" if isinstance(quota, (int, float)) and quota == int(quota) else f"{quota}"
-                
-                # Create embed for visual display
+
                 embed = discord.Embed(
-                    title=f"📊 AC Points: {member_name}",
-                    color=discord.Color.blue()
+                    title=f"📊 AC Points: {display_name}",
+                    description=f"Cycle: **{period_name}**",
+                    color=discord.Color.from_rgb(56, 201, 138) if (percentage >= 100 or is_exempt or is_protected) else discord.Color.from_rgb(50, 197, 232),
                 )
                 embed.add_field(name="Current Points", value=total_str, inline=True)
                 embed.add_field(name="Quota Required", value=quota_str, inline=True)
                 embed.add_field(name="Progress", value=f"{percentage}%", inline=True)
-                
-                # Add status bar
-                if quota > 0:
+
+                if is_exempt:
+                    embed.add_field(name="Standing", value="⭐ **Exempt** from current cycle quota", inline=False)
+                elif is_protected:
+                    embed.add_field(name="Standing", value="🛡️ **Protected (Inactivity Notice)**", inline=False)
+                elif quota > 0:
                     progress_value = min(int(percentage / 10), 10)
                     bar = "█" * progress_value + "░" * (10 - progress_value)
-                    embed.add_field(name="Status", value=bar, inline=False)
-                    
+                    embed.add_field(name="Progress Bar", value=f"`{bar}`", inline=False)
+
                     if percentage >= 100:
                         embed.add_field(name="Standing", value="✅ Quota complete!", inline=False)
                     else:
                         points_needed = round(quota - total_points, 2)
                         embed.add_field(name="Standing", value=f"⏳ {points_needed} more points needed", inline=False)
-                
-                await handler.send(embed=embed)
+                elif status_label:
+                    embed.add_field(name="Standing", value=status_label, inline=False)
+
+                await handler.send(content=tip, embed=embed)
             else:
                 await handler.send(
                     f"❌ Could not retrieve points: {result.get('message', 'Unknown error')}"
                 )
         except Exception as e:
             await handler.send(f"❌ Error checking points: {str(e)}")
+
+    async def _handle_list_titles(self, handler: ResponseHandler, month: Optional[str] = None):
+        """Display live monthly & cycle title standings and awarded winners."""
+        try:
+            res = await tf_api.get_titles(month=month, guild_id=handler.guild_id)
+            if not res.get('success'):
+                await handler.send(f"❌ Could not retrieve title standings: {res.get('message', 'Unknown error')}")
+                return
+
+            titles = res.get('titles', {})
+            month_key = res.get('month_key', 'Current Month')
+            period_name = res.get('period_name')
+
+            if not titles:
+                await handler.send(f"ℹ️ No titles are configured for this sector yet (month: `{month_key}`).")
+                return
+
+            desc = f"Monthly standings for **{month_key}**"
+            if period_name:
+                desc += f" · Active cycle: **{period_name}**"
+
+            embed = discord.Embed(
+                title="🏆 Sector Title Accolades & Monthly Standings",
+                description=desc,
+                color=discord.Color.from_rgb(50, 197, 232),  # Nexus Electric Cyan
+            )
+
+            for idx, (title_name, info) in enumerate(titles.items()):
+                if idx >= 24:
+                    break
+                cadence = "Monthly" if info.get("is_monthly") else "Cycle"
+                status_tag = (
+                    "🏅 Awarded" if info.get("is_awarded")
+                    else ("✅ Qualified" if info.get("qualified") else ("📈 Leading" if info.get("has_participants") else "⚪ Uncontested"))
+                )
+                tie_str = " (Tie)" if info.get("is_tie") else ""
+                leader_line = (
+                    f"👑 **{info.get('winner')}**{tie_str} — `{info.get('count', 0)}/{info.get('quantity_required', 0)}+`"
+                    if info.get("has_participants")
+                    else "No participants yet"
+                )
+
+                top_rows = info.get("leaderboard", [])[:3]
+                lb_lines = ""
+                if len(top_rows) > 1:
+                    lb_lines = "\n" + " · ".join(
+                        f"#{r['position']} {r['member_name']} (`{r['count']}`)" for r in top_rows
+                    )
+
+                embed.add_field(
+                    name=f"@{title_name} ({cadence}) — {status_tag}",
+                    value=f"{leader_line}\n*{info.get('activity_required', '')}*{lb_lines}",
+                    inline=False,
+                )
+
+            embed.set_footer(text=f"Nexus Tactical Operations · Use /titles month:YYYY-MM to view past months")
+            await handler.send(embed=embed)
+        except Exception as e:
+            await handler.send(f"❌ Error retrieving title standings: {str(e)}")
 
     async def _handle_list_activities(self, handler: ResponseHandler):
         """Display all currently configured active activity types and their point values."""
