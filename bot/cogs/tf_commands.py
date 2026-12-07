@@ -186,15 +186,15 @@ async def build_dynamic_system_prompt() -> str:
 Parse user commands and extract the intent and entities.
 
 Valid actions:
-- change_rank: Change a member's rank
+- change_rank: Change a member's rank (omit member_name if user refers to themselves)
 - get_member_info: Get information about a member (omit member_name if user asks about themselves, e.g. "what is my rank")
 - list_members: List all members or filter by rank
 - add_member: Add a new member
 - remove_member: Remove a member
-- log_activity: Log one activity for a member (single entry)
-- bulk_log_activity: Log multiple activities for one member (quantity > 1) OR log an activity for multiple members at once (provide member_names array)
-- remove_activity: Remove the most-recent activity of a given type for a member (quantity = 1)
-- bulk_remove_activity: Remove multiple activities of the same type for a member (quantity > 1)
+- log_activity: Log one activity for a member (omit member_name if user says "for me" / "log a training")
+- bulk_log_activity: Log multiple activities for one member (quantity > 1; omit member_name for self) OR log an activity for multiple members at once (provide member_names array; include "me" if user includes themselves, e.g. ["me", "Alice"])
+- remove_activity: Remove the most-recent activity of a given type for a member (quantity = 1; omit member_name if user says "remove my training" / "from me")
+- bulk_remove_activity: Remove multiple activities of the same type for a member (quantity > 1; omit member_name for self)
 - count_activities: Count how many activities of a type a member has (omit member_name if user asks about themselves)
 - check_points: Check AC points and quota progress (omit member_name if user asks "my points" / "how many points do I have")
 - list_activities: List all valid activity types and their point values
@@ -237,10 +237,15 @@ CRITICAL: Activity Type Spelling
 - "jct" or "joint combat" -> MUST map to "Joint Combat Training"
 - This is extremely important for the database to recognize the activity.
 
-IMPORTANT: Single vs Bulk Activity Logging (Single & Multi-Member)
-- When the user says "log a training for John" -> log_activity, quantity omitted
-- When the user says "log 4 trainings for John" -> bulk_log_activity, member_name: "John", quantity: 4
-- When the user says "log a patrol for Alice, Bob, and Charlie" -> bulk_log_activity, member_names: ["Alice", "Bob", "Charlie"], activity_type: "Patrol", quantity: 1
+IMPORTANT: Self-Reference & Single vs Bulk Activity Logging
+- When the user refers to themselves ("for me", "my", "from me", "I") on ANY action (log_activity, bulk_log_activity, remove_activity, bulk_remove_activity, check_points, count_activities, get_member_info, change_rank), OMIT member_name (or set it to "me").
+- "log a training for me" or "log a patrol" -> log_activity, member_name omitted
+- "log 3 raids for me" -> bulk_log_activity, member_name omitted, activity_type: "Raid", quantity: 3
+- "remove my last training" or "undo a patrol for me" -> remove_activity, member_name omitted
+- "remove 2 raids from me" -> bulk_remove_activity, member_name omitted, activity_type: "Raid", quantity: 2
+- "log a patrol for me, Alice, and Bob" -> bulk_log_activity, member_names: ["me", "Alice", "Bob"], activity_type: "Patrol", quantity: 1
+- "log a training for John" -> log_activity, member_name: "John"
+- "log 4 trainings for John" -> bulk_log_activity, member_name: "John", quantity: 4
 - Rule: if multiple members are named OR quantity > 1, use bulk_log_activity.
 - The "quantity" field is always an integer >= 1.
 
@@ -665,8 +670,8 @@ class TFSystemCog(commands.Cog):
         except Exception:
             return []
 
-    @app_commands.command(name="link", description="Link your Discord account to your Roblox operative profile")
-    @app_commands.describe(roblox_username="Your exact Roblox or roster username in this sector")
+    @app_commands.command(name="link", description="Link your Discord ID permanently to your operative record in the database")
+    @app_commands.describe(roblox_username="Your Roblox username or Roblox User ID in this sector")
     async def slash_link(self, interaction: discord.Interaction, roblox_username: str):
         if not await self._resolve_guild_access(interaction.guild_id):
             await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
@@ -679,9 +684,11 @@ class TFSystemCog(commands.Cog):
         )
         if res.get("success") and res.get("member"):
             m = res["member"]
+            rid_part = f" · Roblox ID `{m.get('roblox_id')}`" if m.get("roblox_id") else ""
             await interaction.followup.send(
-                f"✅ Linked your Discord account to **{m.get('roblox_username') or m.get('discord_username')}** (`{m.get('current_rank')}`). "
-                f"You can now run `/points`, `/whoami`, and `@Cortex how many points do I have`!",
+                f"✅ Linked your Discord ID permanently to **{m.get('roblox_username') or m.get('discord_username')}** "
+                f"(`{m.get('current_rank')}` · DB Record `#{m.get('id')}`{rid_part}).\n"
+                f"Even if you change your Roblox username, your link stays intact! You can now omit your username on `/points`, `/log`, `/whoami`, and `@Cortex` commands.",
                 ephemeral=True,
             )
         else:
@@ -720,10 +727,10 @@ class TFSystemCog(commands.Cog):
             return
         await self._handle_check_points(handler, {"member_name": member})
 
-    @app_commands.command(name="log", description="Log an operational activity for a member")
+    @app_commands.command(name="log", description="Log an operational activity (defaults to yourself if member is omitted)")
     @app_commands.describe(
-        member="Operative username or @mention",
         activity="Activity type configured for this sector",
+        member="Optional operative username or @mention (leave blank to log for yourself)",
         quantity="Number of entries to log (default 1)",
         notes="Optional notes or citation",
     )
@@ -731,8 +738,8 @@ class TFSystemCog(commands.Cog):
     async def slash_log(
         self,
         interaction: discord.Interaction,
-        member: str,
         activity: str,
+        member: Optional[str] = None,
         quantity: int = 1,
         notes: Optional[str] = None,
     ):
@@ -787,9 +794,9 @@ class TFSystemCog(commands.Cog):
             return
         await self._handle_cycle_summary(handler)
 
-    @app_commands.command(name="ia", description="Toggle Inactivity Notice (IA) protection for an operative (HCT / AC Mgmt)")
-    @app_commands.describe(member="Operative username or @mention", reason="Optional IA reason")
-    async def slash_ia(self, interaction: discord.Interaction, member: str, reason: Optional[str] = None):
+    @app_commands.command(name="ia", description="Toggle Inactivity Notice (IA) protection (defaults to yourself if member is omitted)")
+    @app_commands.describe(member="Optional operative username or @mention (leave blank for yourself)", reason="Optional IA reason")
+    async def slash_ia(self, interaction: discord.Interaction, member: Optional[str] = None, reason: Optional[str] = None):
         if not await self._resolve_guild_access(interaction.guild_id):
             await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
             return
@@ -797,7 +804,7 @@ class TFSystemCog(commands.Cog):
         handler = ResponseHandler(interaction, is_interaction=True)
         if not await self.check_action_permission(handler, 'manage_ac'):
             return
-        mem, err, _ = await self._resolve_member(handler, member, allow_self=False)
+        mem, err, _ = await self._resolve_member(handler, member, allow_self=True)
         if err:
             await handler.send(err)
             return
@@ -814,9 +821,9 @@ class TFSystemCog(commands.Cog):
         else:
             await handler.send(f"❌ {res.get('message', 'Failed to toggle IA status.')}")
 
-    @app_commands.command(name="exempt", description="Toggle AC Exemption for an operative (HCT / AC Mgmt)")
-    @app_commands.describe(member="Operative username or @mention", reason="Optional exemption reason")
-    async def slash_exempt(self, interaction: discord.Interaction, member: str, reason: Optional[str] = None):
+    @app_commands.command(name="exempt", description="Toggle AC Exemption (defaults to yourself if member is omitted)")
+    @app_commands.describe(member="Optional operative username or @mention (leave blank for yourself)", reason="Optional exemption reason")
+    async def slash_exempt(self, interaction: discord.Interaction, member: Optional[str] = None, reason: Optional[str] = None):
         if not await self._resolve_guild_access(interaction.guild_id):
             await interaction.response.send_message("❌ This bot is restricted to configured sector servers.", ephemeral=True)
             return
@@ -824,7 +831,7 @@ class TFSystemCog(commands.Cog):
         handler = ResponseHandler(interaction, is_interaction=True)
         if not await self.check_action_permission(handler, 'manage_ac'):
             return
-        mem, err, _ = await self._resolve_member(handler, member, allow_self=False)
+        mem, err, _ = await self._resolve_member(handler, member, allow_self=True)
         if err:
             await handler.send(err)
             return
@@ -1129,19 +1136,22 @@ class TFSystemCog(commands.Cog):
 
     
     async def _handle_change_rank(self, handler: ResponseHandler, params: dict):
-        """Handle rank change requests"""
+        """Handle rank change requests (supports self via /link, @mentions, and usernames)."""
         member_name = params.get('member_name')
         new_rank = params.get('new_rank')
-        
-        if not member_name or not new_rank:
-            await handler.send(
-                "❌ I need both a member name and a new rank."
-            )
+
+        if not new_rank:
+            await handler.send("❌ I need a target rank to promote/demote to.")
             return
-        
-        # Call API to change rank
-        result = await tf_api.change_rank_by_name(
-            member_name=member_name,
+
+        target_member, err, _ = await self._resolve_member(handler, member_name, allow_self=True)
+        if err:
+            await handler.send(err)
+            return
+
+        # Call API directly by immutable DB member_id
+        result = await tf_api.change_member_rank(
+            member_id=target_member['id'],
             new_rank=new_rank,
             reason=f"Promoted via Discord by {handler.user.name}",
             discord_user_id=str(handler.user.id)
@@ -1340,14 +1350,14 @@ class TFSystemCog(commands.Cog):
             await handler.send(f"❌ Failed to remove member: {result.get('message')}")
 
     async def _handle_log_activity(self, handler: ResponseHandler, params: dict):
-        """Handle single activity log requests (supports @mentions)."""
+        """Handle single activity log requests (supports self via /link and @mentions)."""
         member_name = params.get('member_name')
         activity_type = params.get('activity_type')
         description = params.get('description')
         quantity = int(params.get('quantity') or 1)
 
-        if not member_name or not activity_type:
-            await handler.send("❌ I need both a member name and an activity type.")
+        if not activity_type:
+            await handler.send("❌ I need an activity type to log.")
             return
 
         if quantity > 200:
@@ -1356,11 +1366,11 @@ class TFSystemCog(commands.Cog):
                 f"Please split them into smaller batches."
             )
             return
-        member, err, _ = await self._resolve_member(handler, member_name, allow_self=False)
+        member, err, _ = await self._resolve_member(handler, member_name, allow_self=True)
         if err:
             await handler.send(err)
             return
-        display_name = member.get('discord_username') or member.get('roblox_username') or member_name
+        display_name = member.get('discord_username') or member.get('roblox_username') or member_name or 'Operative'
         
         # Log activity
         try:
@@ -1412,10 +1422,16 @@ class TFSystemCog(commands.Cog):
             await handler.send("❌ Provide an activity type and at least one operative username.")
             return
 
-        # Pre-resolve any <@user_id> Discord mentions to usernames
+        # Pre-resolve "me"/"self" and <@user_id> Discord mentions via DB discord_id
         resolved_names = []
         for token in raw_names:
-            m_match = re.fullmatch(r"<@!?(\d+)>", token.strip())
+            clean_tok = token.strip()
+            if clean_tok.lower() in ("me", "my", "self", "myself", "i"):
+                self_mem, _, _ = await self._resolve_member(handler, None, allow_self=True)
+                if self_mem:
+                    resolved_names.append(self_mem.get("roblox_username") or self_mem.get("discord_username"))
+                    continue
+            m_match = re.fullmatch(r"<@!?(\d+)>", clean_tok)
             if m_match:
                 uid = m_match.group(1)
                 lk = await tf_api.get_member_by_discord_id(uid, guild_id=handler.guild_id)
@@ -1427,7 +1443,7 @@ class TFSystemCog(commands.Cog):
                     if gm:
                         resolved_names.append(re.sub(r"^\[[^\]]+\]\s*", "", gm.display_name or "").strip() or gm.name)
                         continue
-            resolved_names.append(token.strip())
+            resolved_names.append(clean_tok)
 
         res = await tf_api.bulk_log_members(
             member_names=resolved_names,
@@ -1518,8 +1534,8 @@ class TFSystemCog(commands.Cog):
         member_name = params.get('member_name')
         quantity = max(1, int(params.get('quantity') or 2))
 
-        if not member_name or not activity_type:
-            await handler.send("❌ I need both a member name and an activity type.")
+        if not activity_type:
+            await handler.send("❌ I need an activity type to log.")
             return
 
         if quantity > 200:
@@ -1529,11 +1545,11 @@ class TFSystemCog(commands.Cog):
             )
             return
 
-        member, err, _ = await self._resolve_member(handler, member_name, allow_self=False)
+        member, err, _ = await self._resolve_member(handler, member_name, allow_self=True)
         if err:
             await handler.send(err)
             return
-        member_name = member.get('discord_username') or member.get('roblox_username') or member_name
+        member_name = member.get('discord_username') or member.get('roblox_username') or member_name or 'Operative'
 
         try:
             result = await tf_api.log_activity(
@@ -1568,18 +1584,15 @@ class TFSystemCog(commands.Cog):
             print(f"Full result: {locals().get('result', 'No result')}")
 
     async def _handle_remove_activity(self, handler: ResponseHandler, params: dict):
-        """Handle single activity removal — delegates to the by-type API endpoint."""
+        """Handle single activity removal (supports self via /link and @mentions)."""
         member_name = params.get('member_name')
         activity_type = params.get('activity_type')
 
-        if not member_name:
-            await handler.send("❌ I need a member name to find which activity to remove.")
+        member, err, _ = await self._resolve_member(handler, member_name, allow_self=True)
+        if err:
+            await handler.send(err)
             return
-
-        member = await tf_api.find_member_by_name(member_name)
-        if not member:
-            await handler.send(f"❌ Could not find member **{member_name}**")
-            return
+        member_name = member.get('discord_username') or member.get('roblox_username') or member_name or 'Operative'
 
         # If no activity type, fall back to removing the single most-recent entry
         # by fetching the latest activity and passing its type.
@@ -1619,22 +1632,20 @@ class TFSystemCog(commands.Cog):
             print(f"Full result: {locals().get('result', 'No result')}")
 
     async def _handle_bulk_remove_activity(self, handler: ResponseHandler, params: dict):
-        """Handle bulk activity removal (quantity > 1)."""
+        """Handle bulk activity removal (quantity > 1; supports self via /link and @mentions)."""
         member_name = params.get('member_name')
         activity_type = params.get('activity_type')
         quantity = max(1, int(params.get('quantity') or 2))
 
-        if not member_name:
-            await handler.send("❌ I need a member name.")
-            return
         if not activity_type:
             await handler.send("❌ I need an activity type to remove in bulk.")
             return
 
-        member = await tf_api.find_member_by_name(member_name)
-        if not member:
-            await handler.send(f"❌ Could not find member **{member_name}**")
+        member, err, _ = await self._resolve_member(handler, member_name, allow_self=True)
+        if err:
+            await handler.send(err)
             return
+        member_name = member.get('discord_username') or member.get('roblox_username') or member_name or 'Operative'
 
         try:
             result = await tf_api.remove_activities_by_type(
