@@ -9,7 +9,6 @@ from discord import app_commands
 import os
 import re
 from typing import Optional, List
-from groq import AsyncGroq
 import json
 import asyncio
 from dotenv import load_dotenv
@@ -19,22 +18,28 @@ env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 load_dotenv(env_path)
 print(f"[TF Commands] Loaded .env from: {env_path}")
 
-# Import the TF API client (from parent directory)
+# Import the TF API client and Gemini AI package (from parent directory)
 import sys
-import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tf_api_client import TFSystemAPI
+from ai import (
+    GEMINI_MODEL,
+    GEMINI_OWNER_MODEL,
+    OWNER_DISCORD_ID,
+    OwnerAgent,
+    has_dedicated_owner_key,
+    is_owner_user,
+    parse_intent_with_gemini as _gemini_parse_intent,
+)
 
-# Get Groq configuration from environment
-GROQ_API_KEY = os.getenv('GROQ_API_KEY')
-GROQ_MODEL = os.getenv('GROQ_MODEL', 'llama-3.3-70b-versatile')
 ALLOWED_GUILD_ID = os.getenv('ALLOWED_GUILD_ID')
 
-# Debug: Show which model is being used
-print(f"[TF Commands] Using Groq model: {GROQ_MODEL}")
-
-# Initialize non-blocking AsyncGroq client
-groq_client = AsyncGroq(api_key=GROQ_API_KEY)
+# Debug: Show which Gemini models & key isolation mode are active (never print keys)
+print(f"[TF Commands] Using Gemini public model: {GEMINI_MODEL}")
+print(
+    f"[TF Commands] Using Gemini owner model: {GEMINI_OWNER_MODEL} "
+    f"({'dedicated owner key' if has_dedicated_owner_key() else 'shared key fallback'})"
+)
 
 # Initialize TF System API
 tf_api = TFSystemAPI(
@@ -45,7 +50,7 @@ tf_api = TFSystemAPI(
 # Define allowed roles (Commander, Marshal, General)
 ALLOWED_ROLES = ['Staff Team', 'Prospect', 'Commander', 'Marshal', 'General']
 GENERAL_ROLE_ID = 729817672585314305
-DEVELOPER_DISCORD_ID = 751920066332721152
+DEVELOPER_DISCORD_ID = OWNER_DISCORD_ID
 
 
 def is_developer():
@@ -309,59 +314,13 @@ Respond ONLY with a JSON object in this format:
 If you can't parse the command, set action to "unknown" and explain in a "reason" field."""
 
 
-async def parse_intent_with_groq(user_message: str) -> dict:
+async def parse_intent_with_gemini(user_message: str) -> dict:
     """
-    Use AsyncGroq AI with strict JSON mode to parse user intent without blocking the event loop.
+    Use Google AI Studio Gemini (public API key, stateless, strict TF-only JSON schema)
+    to parse standard member TF commands without blocking the event loop.
     """
     system_prompt = await build_dynamic_system_prompt()
-    safe_message = (user_message or "").strip()[:500]
-
-    try:
-        completion = await asyncio.wait_for(
-            groq_client.chat.completions.create(
-                model=GROQ_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": safe_message},
-                ],
-                temperature=0.1,
-                max_tokens=500,
-                response_format={"type": "json_object"},
-            ),
-            timeout=12.0,
-        )
-
-        response_text = (completion.choices[0].message.content or "").strip()
-        json_start = response_text.find('{')
-        json_end = response_text.rfind('}') + 1
-        if json_start != -1 and json_end != 0:
-            response_text = response_text[json_start:json_end]
-
-        intent = json.loads(response_text)
-        if not isinstance(intent, dict):
-            return {"action": "unknown", "reason": "Unexpected parser response.", "confidence": 0.0}
-        intent.setdefault("parameters", {})
-        return intent
-
-    except asyncio.TimeoutError:
-        print("[TF Commands] Groq request timed out after 12s")
-        return {
-            "action": "parser_error",
-            "reason": "The AI command parser timed out. Try again or use a direct slash command like `/points`, `/log`, `/bulk_log`, `/titles`, or `/cycle`.",
-            "confidence": 0.0,
-        }
-    except Exception as e:
-        err_str = str(e)
-        print(f"Error parsing intent with Groq: {err_str}")
-        if "429" in err_str or "rate_limit" in err_str.lower():
-            reason = "The AI parser is temporarily rate-limited. Use direct slash commands (`/points`, `/log`, `/bulk_log`, `/titles`, `/cycle`) immediately."
-        else:
-            reason = "The AI command parser is temporarily unavailable. Try a direct slash command (`/points`, `/log`, `/titles`, `/cycle`)."
-        return {
-            "action": "parser_error",
-            "reason": reason,
-            "confidence": 0.0,
-        }
+    return await _gemini_parse_intent(user_message=user_message, system_prompt=system_prompt)
 
 
 async def _deliver_bot_message(
@@ -670,7 +629,7 @@ class ResponseHandler:
         self.context = context
         self.is_interaction = is_interaction
 
-    async def send(self, content=None, embed=None, view=None):
+    async def send(self, content=None, embed=None, view=None, file=None):
         kwargs = {}
         if content is not None:
             kwargs["content"] = content
@@ -678,6 +637,8 @@ class ResponseHandler:
             kwargs["embed"] = embed
         if view is not None:
             kwargs["view"] = view
+        if file is not None:
+            kwargs["file"] = file
 
         if self.is_interaction:
             return await self.context.followup.send(**kwargs)
@@ -708,11 +669,65 @@ class ResponseHandler:
         return self.context.guild
 
 
+class PassthroughCapturingHandler:
+    """
+    Wraps a ResponseHandler for owner tool calls: delivers native Discord embeds/views
+    while capturing a structured text summary so the Owner Agent sees what was posted.
+    """
+    def __init__(self, real_handler: ResponseHandler):
+        self._real = real_handler
+        self.captured: List[str] = []
+
+    async def send(self, content=None, embed=None, view=None, file=None):
+        parts = []
+        if content:
+            parts.append(str(content))
+        if embed is not None:
+            if getattr(embed, "title", None):
+                parts.append(f"[Embed] {embed.title}")
+            if getattr(embed, "description", None):
+                parts.append(str(embed.description))
+            for f in getattr(embed, "fields", []):
+                parts.append(f"- {f.name}: {f.value}")
+        if parts:
+            self.captured.append("\n".join(parts))
+        return await self._real.send(content=content, embed=embed, view=view, file=file)
+
+    @property
+    def context(self):
+        return self._real.context
+
+    @property
+    def is_interaction(self):
+        return self._real.is_interaction
+
+    @property
+    def user(self):
+        return self._real.user
+
+    @property
+    def guild_id(self):
+        return self._real.guild_id
+
+    @property
+    def channel_id(self):
+        return self._real.channel_id
+
+    @property
+    def channel(self):
+        return self._real.channel
+
+    @property
+    def guild(self):
+        return self._real.guild
+
+
 class TFSystemCog(commands.Cog):
     """Cog for TF System management commands"""
     
     def __init__(self, bot):
         self.bot = bot
+        self.owner_agent = OwnerAgent(bot=bot, tf_cog=self)
     
     # Helper to check permissions synchronously for message events
     def check_permissions(self, user):
@@ -791,59 +806,143 @@ class TFSystemCog(commands.Cog):
             print(f"[TF Commands] Error resolving guild tenant for {guild_id_str}: {e}")
         return False
 
+    async def _build_owner_tf_context_summary(self) -> str:
+        """Fetch a compact list of live TF activities and ranks for the Owner Agent."""
+        lines = []
+        try:
+            activities = await tf_api.get_activity_types()
+            if activities:
+                act_str = ", ".join(f"{a.get('name')} ({a.get('points')} pts)" for a in activities if a.get('name'))
+                lines.append(f"Valid activity types: {act_str}")
+        except Exception:
+            pass
+        try:
+            ranks_res = await tf_api.get_ranks()
+            if ranks_res and ranks_res.get("success"):
+                rank_names = [r.get("rank_name") for r in ranks_res.get("ranks", []) if r.get("rank_name")]
+                if rank_names:
+                    lines.append(f"Valid ranks: {', '.join(rank_names)}")
+        except Exception:
+            pass
+        return "\n".join(lines)
+
+    async def _run_owner_request(self, handler: ResponseHandler, content: str, is_tf_guild: bool):
+        """Route an authenticated owner request into the Owner Agent (separate owner API key)."""
+        tf_summary = await self._build_owner_tf_context_summary() if is_tf_guild else ""
+        await self.owner_agent.handle_message(
+            handler=handler,
+            user_message=content,
+            is_tf_guild=is_tf_guild,
+            tf_context_summary=tf_summary,
+        )
+
     @commands.Cog.listener()
     async def on_message(self, message):
-        # Ignore messages from self
-        if message.author == self.bot.user:
+        # Ignore messages from self or other bots
+        if message.author == self.bot.user or getattr(message.author, "bot", False):
             return
 
-        # Check if bot is mentioned
-        if self.bot.user.mentioned_in(message) and not message.mention_everyone:
-            # Require a registered Discord server (block DMs)
-            if not message.guild:
+        owner_caller = is_owner_user(message.author.id)
+        mentioned = self.bot.user.mentioned_in(message) and not message.mention_everyone
+
+        # Direct Messages: Owner gets full conversational Owner Agent without needing a mention;
+        # non-owners retain the exact existing DM block behavior.
+        if not message.guild:
+            if owner_caller:
+                content = message.content.replace(f'<@{self.bot.user.id}>', '').replace(f'<@!{self.bot.user.id}>', '').strip()
+                if not content:
+                    return
+                handler = ResponseHandler(message, is_interaction=False)
+                try:
+                    async with message.channel.typing():
+                        await self._run_owner_request(handler, content, is_tf_guild=False)
+                except Exception as e:
+                    import traceback
+                    print(f"Error in owner DM handler: {e}")
+                    traceback.print_exc()
+                return
+
+            if mentioned:
                 await message.channel.send("⚠️ Please run Nexus commands inside a registered Discord server.")
-                return
+            return
 
-            permissions = message.channel.permissions_for(message.guild.me)
-            if not permissions.send_messages:
-                return
+        # Guild messages require an explicit @Cortex mention
+        if not mentioned:
+            return
 
-            # Check for allowed guild or multi-tenant sector guild
-            if not await self._resolve_guild_access(message.guild.id):
-                return
-            # Clean content: remove mention
-            content = message.content.replace(f'<@{self.bot.user.id}>', '').strip()
-            # Also handle nickname mentions if any
-            content = content.replace(f'<@!{self.bot.user.id}>', '').strip()
-            
+        permissions = message.channel.permissions_for(message.guild.me)
+        can_send = (
+            permissions.send_messages_in_threads
+            if isinstance(message.channel, discord.Thread)
+            else permissions.send_messages
+        )
+        if not can_send:
+            return
+
+        # Clean content: remove mention (standard and nickname formats)
+        content = message.content.replace(f'<@{self.bot.user.id}>', '').strip()
+        content = content.replace(f'<@!{self.bot.user.id}>', '').strip()
+
+        if owner_caller:
+            # Owner can invoke Cortex in ANY server the bot belongs to.
+            # If the server is a registered TF sector, bind tenant scope so TF actions are also available.
+            is_tf_guild = await self._resolve_guild_access(message.guild.id)
             if not content:
-                await message.channel.send("👋 Hello! How can I help you with the Taskforce System?")
+                await message.channel.send("👋 Ready! Ask me anything or give me a channel/server scan task.")
                 return
 
-            # Show typing indicator (with fallback if typing fails)
             handler = ResponseHandler(message, is_interaction=False)
             command_executed = False
             try:
                 async with message.channel.typing():
                     command_executed = True
-                    await self.process_command(handler, content)
+                    await self._run_owner_request(handler, content, is_tf_guild=is_tf_guild)
             except discord.Forbidden:
-                print(f"Permission error: Cannot type/send messages in channel {message.channel.id} ({message.channel.name if hasattr(message.channel, 'name') else 'DM'})")
+                print(f"Permission error: Cannot type/send messages in channel {message.channel.id}")
             except Exception as e:
                 if not command_executed:
-                    print(f"Typing indicator failed ({e}). Attempting to run command without typing...")
                     try:
-                        await self.process_command(handler, content)
+                        await self._run_owner_request(handler, content, is_tf_guild=is_tf_guild)
                     except Exception as inner_e:
                         import traceback
-                        print(f"Error in on_message handler (without typing): {inner_e}")
+                        print(f"Error in owner on_message handler (without typing): {inner_e}")
                         traceback.print_exc()
-                    else:
-                        pass
                 else:
                     import traceback
-                    print(f"Error in on_message handler: {e}")
+                    print(f"Error in owner on_message handler: {e}")
                     traceback.print_exc()
+            return
+
+        # Standard non-owner path: require registered sector guild and TF-only parser
+        if not await self._resolve_guild_access(message.guild.id):
+            return
+
+        if not content:
+            await message.channel.send("👋 Hello! How can I help you with the Taskforce System?")
+            return
+
+        # Show typing indicator (with fallback if typing fails)
+        handler = ResponseHandler(message, is_interaction=False)
+        command_executed = False
+        try:
+            async with message.channel.typing():
+                command_executed = True
+                await self.process_command(handler, content)
+        except discord.Forbidden:
+            print(f"Permission error: Cannot type/send messages in channel {message.channel.id} ({message.channel.name if hasattr(message.channel, 'name') else 'DM'})")
+        except Exception as e:
+            if not command_executed:
+                print(f"Typing indicator failed ({e}). Attempting to run command without typing...")
+                try:
+                    await self.process_command(handler, content)
+                except Exception as inner_e:
+                    import traceback
+                    print(f"Error in on_message handler (without typing): {inner_e}")
+                    traceback.print_exc()
+            else:
+                import traceback
+                print(f"Error in on_message handler: {e}")
+                traceback.print_exc()
 
     async def _resolve_member(self, handler: ResponseHandler, member_name: Optional[str] = None, allow_self: bool = True):
         """
@@ -1119,6 +1218,13 @@ class TFSystemCog(commands.Cog):
 
     @app_commands.command(name="tf", description="Natural language sector management command")
     async def tf_command(self, interaction: discord.Interaction, command: str):
+        if is_owner_user(interaction.user.id):
+            is_tf_guild = await self._resolve_guild_access(interaction.guild_id) if interaction.guild_id else False
+            await interaction.response.defer()
+            handler = ResponseHandler(interaction, is_interaction=True)
+            await self._run_owner_request(handler, command, is_tf_guild=is_tf_guild)
+            return
+
         if not await self._resolve_guild_access(interaction.guild_id):
             await interaction.response.send_message(
                 "❌ This bot is restricted to configured sector servers.",
@@ -1357,18 +1463,75 @@ class TFSystemCog(commands.Cog):
                 embed.set_footer(text="Nexus Multi-Tenant System • Unmapped Guild")
                 await handler.send(embed=embed)
 
+    async def _dispatch_tf_action(self, handler: ResponseHandler, action: str, params: dict) -> bool:
+        """Dispatch a validated TF System action to its handler. Returns True if recognized."""
+        if action == 'change_rank':
+            await self._handle_change_rank(handler, params)
+        elif action == 'get_member_info':
+            await self._handle_get_member_info(handler, params)
+        elif action == 'list_members':
+            await self._handle_list_members(handler, params)
+        elif action == 'add_member':
+            await self._handle_add_member(handler, params)
+        elif action == 'remove_member':
+            await self._handle_remove_member(handler, params)
+        elif action == 'log_activity':
+            await self._handle_log_activity(handler, params)
+        elif action == 'bulk_log_activity':
+            await self._handle_bulk_log_activity(handler, params)
+        elif action == 'remove_activity':
+            await self._handle_remove_activity(handler, params)
+        elif action == 'bulk_remove_activity':
+            await self._handle_bulk_remove_activity(handler, params)
+        elif action == 'count_activities':
+            await self._handle_count_activities(handler, params)
+        elif action == 'check_points':
+            await self._handle_check_points(handler, params)
+        elif action == 'list_activities':
+            await self._handle_list_activities(handler)
+        elif action == 'list_quotas':
+            await self._handle_list_quotas(handler)
+        elif action in ['list_titles', 'titles', 'title_standings']:
+            await self._handle_list_titles(handler, month=params.get('month'))
+        elif action in ['cycle_summary', 'cycle']:
+            await self._handle_cycle_summary(handler)
+        elif action in ['check_tenant', 'tenant', 'sector']:
+            await self._handle_check_tenant(handler)
+        else:
+            return False
+        return True
+
+    async def execute_tf_action_for_owner(self, handler: ResponseHandler, action: str, params: dict) -> dict:
+        """
+        Bridge used by the Owner Agent's `execute_tf_system_action` tool.
+        Posts native Nexus embeds/views to Discord while returning captured outputs to Gemini.
+        """
+        if not is_owner_user(getattr(handler.user, 'id', None)):
+            return {"success": False, "error": "Unauthorized."}
+
+        capturing = PassthroughCapturingHandler(handler)
+        ok = await self._dispatch_tf_action(capturing, action, params or {})
+        if not ok:
+            return {"success": False, "error": f"Unknown TF action: `{action}`"}
+        return {
+            "success": True,
+            "action": action,
+            "already_posted_to_discord": len(capturing.captured) > 0,
+            "outputs": capturing.captured,
+        }
+
     async def process_command(self, handler: ResponseHandler, command_text: str):
-        """Unified command processing logic"""
+        """Unified command processing logic for standard (non-owner) TF requests."""
         try:
-            # Parse intent using Groq
-            intent = await parse_intent_with_groq(command_text)
+            # Parse intent using Gemini (public API key, TF-only schema)
+            intent = await parse_intent_with_gemini(command_text)
             
             if intent.get('action') == 'parser_error':
                 await handler.send(f"⚠️ {intent.get('reason', 'The command parser is temporarily unavailable.')}")
                 return
 
             if intent.get('action') == 'unknown':
-                # Just return a simple error message instead of chatting
+                # Just return a simple error message instead of chatting (silent capability boundary)
                 await handler.send("❌ I didn't understand that command. Try rephrasing your request, or use `/points`, `/log`, `/bulk_log`, `/titles`, or `/cycle`.")
                 return
             
@@ -1419,55 +1582,8 @@ class TFSystemCog(commands.Cog):
                 except Exception as e:
                     print(f"[TF Commands] Channel restriction check note: {e}")
 
-            if intent['action'] == 'change_rank':
-                await self._handle_change_rank(handler, intent['parameters'])
-                
-            elif intent['action'] == 'get_member_info':
-                await self._handle_get_member_info(handler, intent['parameters'])
-            
-            elif intent['action'] == 'list_members':
-                await self._handle_list_members(handler, intent['parameters'])
-            
-            elif intent['action'] == 'add_member':
-                await self._handle_add_member(handler, intent['parameters'])
-            
-            elif intent['action'] == 'remove_member':
-                await self._handle_remove_member(handler, intent['parameters'])
-            
-            elif intent['action'] == 'log_activity':
-                await self._handle_log_activity(handler, intent['parameters'])
-            
-            elif intent['action'] == 'bulk_log_activity':
-                await self._handle_bulk_log_activity(handler, intent['parameters'])
-            
-            elif intent['action'] == 'remove_activity':
-                await self._handle_remove_activity(handler, intent['parameters'])
-            
-            elif intent['action'] == 'bulk_remove_activity':
-                await self._handle_bulk_remove_activity(handler, intent['parameters'])
-            
-            elif intent['action'] == 'count_activities':
-                await self._handle_count_activities(handler, intent['parameters'])
-            
-            elif intent['action'] == 'check_points':
-                await self._handle_check_points(handler, intent['parameters'])
-
-            elif intent['action'] == 'list_activities':
-                await self._handle_list_activities(handler)
-
-            elif intent['action'] == 'list_quotas':
-                await self._handle_list_quotas(handler)
-
-            elif intent['action'] in ['list_titles', 'titles', 'title_standings']:
-                await self._handle_list_titles(handler, month=intent.get('parameters', {}).get('month'))
-
-            elif intent['action'] in ['cycle_summary', 'cycle']:
-                await self._handle_cycle_summary(handler)
-
-            elif intent['action'] in ['check_tenant', 'tenant', 'sector']:
-                await self._handle_check_tenant(handler)
-
-            else:
+            dispatched = await self._dispatch_tf_action(handler, intent['action'], intent.get('parameters', {}))
+            if not dispatched:
                 # Should not happen if unknown is handled
                 await handler.send("❌ Unknown action returned from parser.")
         

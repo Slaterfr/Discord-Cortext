@@ -1,5 +1,5 @@
 # Usamos una imagen ligera de Python
-FROM python:3.9-slim
+FROM python:3.11-slim
 
 # Creamos un usuario para no correr como root (seguridad)
 RUN useradd -m -u 1000 user

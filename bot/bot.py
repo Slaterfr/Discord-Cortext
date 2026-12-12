@@ -15,7 +15,9 @@ if sys.platform == "win32":
 load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_OWNER_API_KEY = os.getenv("GEMINI_OWNER_API_KEY")
+ENABLE_MEMBERS_INTENT = os.getenv("ENABLE_MEMBERS_INTENT", "false").strip().lower() in ("1", "true", "yes")
 
 
 class NexusBot(commands.Bot):
@@ -24,6 +26,8 @@ class NexusBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True  # Required for on_message and mentions
+        if ENABLE_MEMBERS_INTENT:
+            intents.members = True
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
@@ -43,10 +47,15 @@ class NexusBot(commands.Bot):
             print(f"✗ Error syncing commands: {e}")
 
     async def close(self):
-        # Cleanly close shared HTTP session in tf_commands if loaded
+        # Cleanly close shared HTTP session in tf_commands and Gemini clients if loaded
         try:
             from cogs.tf_commands import tf_api
             await tf_api.close()
+        except Exception:
+            pass
+        try:
+            from ai.gemini_client import close_gemini_clients
+            await close_gemini_clients()
         except Exception:
             pass
         await super().close()
@@ -80,9 +89,14 @@ if __name__ == "__main__":
         print("❌ ERROR: DISCORD_TOKEN not found in environment variables!")
         exit(1)
 
-    if not GROQ_API_KEY:
-        print("❌ ERROR: GROQ_API_KEY not found in environment variables!")
+    if not GEMINI_API_KEY:
+        print("❌ ERROR: GEMINI_API_KEY not found in environment variables!")
         exit(1)
+
+    if GEMINI_OWNER_API_KEY:
+        print("✓ Separate GEMINI_OWNER_API_KEY detected for owner inference")
+    else:
+        print("ℹ️ GEMINI_OWNER_API_KEY not set — owner inference will fall back to GEMINI_API_KEY")
 
     print("🚀 Starting Nexus Bot...")
     bot.run(DISCORD_TOKEN)
