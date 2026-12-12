@@ -13,11 +13,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import sys
+import time
 from typing import Any, Dict, Optional, Tuple
 
 from dotenv import load_dotenv
 from google import genai
+
+logger = logging.getLogger("cortex.gemini")
+if not logger.handlers and not logging.getLogger("cortex").handlers:
+    _h = logging.StreamHandler(sys.stdout)
+    _h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [%(name)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(_h)
+    logger.setLevel(logging.INFO)
 
 # Ensure bot/.env is loaded even when this module is imported directly
 _BOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -44,6 +54,34 @@ GEMINI_OWNER_API_KEY: str = (os.getenv("GEMINI_OWNER_API_KEY") or "").strip()
 
 GEMINI_MODEL: str = (os.getenv("GEMINI_MODEL") or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
 GEMINI_OWNER_MODEL: str = (os.getenv("GEMINI_OWNER_MODEL") or "").strip() or GEMINI_MODEL
+
+
+def mask_api_key(key: Optional[str]) -> str:
+    """Return a safe masked fingerprint (e.g. 'AIza...9x2Q') for logs without leaking secrets."""
+    k = (key or "").strip()
+    if not k:
+        return "(unset)"
+    if len(k) <= 8:
+        return "***"
+    return f"{k[:4]}...{k[-4:]}"
+
+
+def resolve_thinking_level(model: str, desired: Optional[str] = None) -> str:
+    """
+    Return a valid thinking_level for the given Gemini model.
+    Gemini 4 models and gemini-3.8-* do NOT support 'minimal' (lowest is 'low'),
+    whereas Flash-Lite / 3.6 Flash support 'minimal'.
+    """
+    m = (model or "").strip().lower()
+    supports_minimal = any(
+        tag in m for tag in ("3.5-flash-lite", "3.1-flash-lite", "3.6-flash", "3-flash-preview", "robotics-er-2")
+    )
+    level = (desired or "").strip().lower()
+    if not level:
+        return "minimal" if supports_minimal else "low"
+    if level == "minimal" and not supports_minimal:
+        return "low"
+    return level
 
 
 # Strict JSON schema containing ONLY standard TF System actions (zero owner/Discord tools).
@@ -212,6 +250,9 @@ async def parse_intent_with_gemini(
     try:
         client = get_public_gemini_client()
         model = (os.getenv("GEMINI_MODEL") or "").strip() or GEMINI_MODEL
+        thinking_level = resolve_thinking_level(model, os.getenv("GEMINI_THINKING_LEVEL"))
+        pub_key_fp = mask_api_key(os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY))
+        t0 = time.monotonic()
 
         interaction = await asyncio.wait_for(
             client.aio.interactions.create(
@@ -221,7 +262,7 @@ async def parse_intent_with_gemini(
                 store=False,
                 generation_config={
                     "temperature": 0.1,
-                    "thinking_level": "minimal",
+                    "thinking_level": thinking_level,
                 },
                 response_format={
                     "type": "text",
@@ -240,18 +281,35 @@ async def parse_intent_with_gemini(
 
         intent = json.loads(response_text)
         if not isinstance(intent, dict):
+            logger.warning("Gemini parser returned non-dict JSON | model=%s | raw=%r", model, response_text[:200])
             return {"action": "unknown", "parameters": {}, "reason": "Unexpected parser response.", "confidence": 0.0}
 
         if intent.get("action") not in TF_VALID_ACTIONS:
+            logger.warning("Gemini parser returned unrecognized action=%r | model=%s", intent.get("action"), model)
             return {"action": "unknown", "parameters": {}, "reason": "Unrecognized action.", "confidence": 0.0}
 
         params = intent.get("parameters")
         if not isinstance(params, dict):
             intent["parameters"] = {}
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "Parsed TF intent action=%s (conf=%s) in %dms | model=%s thinking=%s key=%s",
+            intent.get("action"),
+            intent.get("confidence"),
+            elapsed_ms,
+            model,
+            thinking_level,
+            pub_key_fp,
+        )
         return intent
 
     except asyncio.TimeoutError:
-        print(f"[TF Commands] Gemini intent parser timed out after {timeout}s")
+        logger.error(
+            "Gemini intent parser timed out after %.1fs | model=%s key=%s",
+            timeout,
+            (os.getenv("GEMINI_MODEL") or "").strip() or GEMINI_MODEL,
+            mask_api_key(os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY)),
+        )
         return {
             "action": "parser_error",
             "parameters": {},
@@ -260,7 +318,17 @@ async def parse_intent_with_gemini(
         }
     except Exception as e:
         err_str = str(e)
-        print(f"[TF Commands] Error parsing intent with Gemini: {err_str}")
+        model_used = (os.getenv("GEMINI_MODEL") or "").strip() or GEMINI_MODEL
+        thinking_used = resolve_thinking_level(model_used, os.getenv("GEMINI_THINKING_LEVEL"))
+        pub_key_fp = mask_api_key(os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY))
+        logger.exception(
+            "Gemini intent parser failed (%s): %s | model=%s thinking=%s key=%s",
+            type(e).__name__,
+            err_str,
+            model_used,
+            thinking_used,
+            pub_key_fp,
+        )
         if "429" in err_str or "rate" in err_str.lower() or "quota" in err_str.lower() or "resource_exhausted" in err_str.lower():
             reason = "The AI parser is temporarily rate-limited. Use direct slash commands (`/points`, `/log`, `/bulk_log`, `/titles`, `/cycle`) immediately."
         else:

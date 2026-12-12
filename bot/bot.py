@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 import discord
@@ -10,6 +11,19 @@ if sys.platform == "win32":
         sys.stdout.reconfigure(encoding='utf-8')
     if hasattr(sys.stderr, 'reconfigure'):
         sys.stderr.reconfigure(encoding='utf-8')
+
+# Configure structured, unbuffered console logging for host/container log viewers (Render/Railway/Docker)
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+_cortex_logger = logging.getLogger("cortex")
+if not _cortex_logger.handlers:
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] [%(name)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    _cortex_logger.addHandler(_handler)
+_cortex_logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
+_cortex_logger.propagate = False
+logger = logging.getLogger("cortex.bot")
 
 # Load environment variables from .env file in the bot directory
 load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
@@ -90,13 +104,35 @@ if __name__ == "__main__":
         exit(1)
 
     if not GEMINI_API_KEY:
-        print("❌ ERROR: GEMINI_API_KEY not found in environment variables!")
+        logger.error("GEMINI_API_KEY not found in environment variables!")
         exit(1)
 
-    if GEMINI_OWNER_API_KEY:
-        print("✓ Separate GEMINI_OWNER_API_KEY detected for owner inference")
-    else:
-        print("ℹ️ GEMINI_OWNER_API_KEY not set — owner inference will fall back to GEMINI_API_KEY")
+    from ai.gemini_client import (
+        GEMINI_MODEL,
+        GEMINI_OWNER_MODEL,
+        mask_api_key,
+        resolve_thinking_level,
+    )
 
-    print("🚀 Starting Nexus Bot...")
+    logger.info(
+        "Gemini public config | model=%s thinking=%s key=%s",
+        GEMINI_MODEL,
+        resolve_thinking_level(GEMINI_MODEL, os.getenv("GEMINI_THINKING_LEVEL")),
+        mask_api_key(GEMINI_API_KEY),
+    )
+    if GEMINI_OWNER_API_KEY:
+        logger.info(
+            "Gemini owner config | model=%s thinking=%s key=%s (dedicated)",
+            GEMINI_OWNER_MODEL,
+            resolve_thinking_level(GEMINI_OWNER_MODEL, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "medium"),
+            mask_api_key(GEMINI_OWNER_API_KEY),
+        )
+    else:
+        logger.info(
+            "Gemini owner config | model=%s thinking=%s (falling back to GEMINI_API_KEY)",
+            GEMINI_OWNER_MODEL,
+            resolve_thinking_level(GEMINI_OWNER_MODEL, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "medium"),
+        )
+
+    logger.info("Starting Nexus Bot...")
     bot.run(DISCORD_TOKEN)

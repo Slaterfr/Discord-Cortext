@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import os
 import time
 from collections import deque
@@ -28,11 +29,17 @@ from .discord_tools import (
     DiscordToolContext,
 )
 from .gemini_client import (
+    GEMINI_API_KEY,
+    GEMINI_OWNER_API_KEY,
     GEMINI_OWNER_MODEL,
     OWNER_CONTEXT_TURNS,
     TF_VALID_ACTIONS,
     get_owner_gemini_client,
+    mask_api_key,
+    resolve_thinking_level,
 )
+
+logger = logging.getLogger("cortex.owner_agent")
 
 MAX_TOOL_ITERATIONS = 8
 OWNER_CALL_TIMEOUT_SECONDS = 75.0
@@ -451,7 +458,21 @@ class OwnerAgent:
 
         client = get_owner_gemini_client()
         model = (os.getenv("GEMINI_OWNER_MODEL") or "").strip() or GEMINI_OWNER_MODEL
-        generation_config = {"thinking_level": "medium"}
+        owner_thinking = resolve_thinking_level(model, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "medium")
+        owner_key_fp = mask_api_key(
+            os.environ.get("GEMINI_OWNER_API_KEY", GEMINI_OWNER_API_KEY)
+            or os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY)
+        )
+        generation_config = {"thinking_level": owner_thinking}
+        logger.info(
+            "Owner turn start | scope=%s turn=%d/%d model=%s thinking=%s key=%s",
+            scope_key,
+            session.turn_count + 1,
+            session.max_turns,
+            model,
+            owner_thinking,
+            owner_key_fp,
+        )
 
         rolled_over = False
         prev_id: Optional[str] = None
@@ -486,7 +507,7 @@ class OwnerAgent:
             interaction = await _create_interaction(initial_input, prev_id)
         except Exception as exc:
             if prev_id and _is_expired_interaction_error(exc):
-                print(f"[OwnerAgent] previous_interaction_id expired for {scope_key}; rolling over cleanly.")
+                logger.warning("previous_interaction_id expired for scope=%s; rolling over cleanly.", scope_key)
                 rolled_over = True
                 seed = session.build_seed_transcript()
                 fallback_input = f"{seed}\n\nOwner: {user_message}" if seed else user_message
@@ -509,6 +530,7 @@ class OwnerAgent:
                 args = getattr(fc, "arguments", None) or {}
                 if not isinstance(args, dict):
                     args = {}
+                logger.info("Executing owner tool=%s | scope=%s", fc.name, scope_key)
                 res, was_reset = await self._execute_tool(
                     name=fc.name,
                     arguments=args,
@@ -517,6 +539,8 @@ class OwnerAgent:
                     scope_key=scope_key,
                     is_tf_guild=is_tf_guild,
                 )
+                if not res.get("success", True):
+                    logger.warning("Owner tool=%s returned error: %s", fc.name, res.get("error") or res.get("message"))
                 return fc, res, was_reset
 
             has_interactive_or_mutating_call = any(
@@ -577,10 +601,11 @@ class OwnerAgent:
             if reply:
                 await send_owner_response(handler, reply)
         except asyncio.TimeoutError:
+            logger.error("OwnerAgent timed out after %.1fs", OWNER_CALL_TIMEOUT_SECONDS)
             await handler.send("⚠️ Gemini timed out while processing that request. Try narrowing the scan limit or retrying.")
         except Exception as e:
             err_str = str(e)
-            print(f"[OwnerAgent] Error: {err_str}")
+            logger.exception("OwnerAgent failed (%s): %s", type(e).__name__, err_str)
             if "429" in err_str or "quota" in err_str.lower() or "resource_exhausted" in err_str.lower():
                 await handler.send("⚠️ Owner Gemini API key is temporarily rate-limited (429). Please retry in a moment.")
             else:

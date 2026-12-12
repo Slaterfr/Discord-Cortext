@@ -363,6 +363,19 @@ class TestDualKeyAndSilentGating(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fetch_channel_messages", enum_vals)
         self.assertNotIn("search_server_messages", enum_vals)
 
+    def test_thinking_level_compatibility_and_key_masking(self):
+        # Gemini 4 models reject 'minimal' -> automatically mapped to 'low'
+        self.assertEqual(gemini_client.resolve_thinking_level("gemini-4-hydrogen", None), "low")
+        self.assertEqual(gemini_client.resolve_thinking_level("gemini-4-hydrogen", "minimal"), "low")
+        self.assertEqual(gemini_client.resolve_thinking_level("gemini-4-neon", "minimal"), "low")
+        self.assertEqual(gemini_client.resolve_thinking_level("gemini-4-hydrogen", "medium"), "medium")
+        # Flash-Lite models support 'minimal'
+        self.assertEqual(gemini_client.resolve_thinking_level("gemini-3.5-flash-lite", None), "minimal")
+        self.assertEqual(gemini_client.resolve_thinking_level("gemini-3.5-flash-lite", "minimal"), "minimal")
+        # Key masking never exposes middle of key
+        self.assertEqual(gemini_client.mask_api_key("AIzaSyABCDEF1234567890wxyz"), "AIza...wxyz")
+        self.assertEqual(gemini_client.mask_api_key(""), "(unset)")
+
 
 class TestDiscordTools(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

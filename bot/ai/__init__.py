@@ -14,7 +14,9 @@ from .gemini_client import (
     get_public_gemini_client,
     has_dedicated_owner_key,
     is_owner_user,
+    mask_api_key,
     parse_intent_with_gemini,
+    resolve_thinking_level,
 )
 from .owner_agent import (
     OwnerAgent,
@@ -42,6 +44,8 @@ __all__ = [
     "get_public_gemini_client",
     "has_dedicated_owner_key",
     "is_owner_user",
+    "mask_api_key",
     "parse_intent_with_gemini",
+    "resolve_thinking_level",
     "send_owner_response",
 ]
