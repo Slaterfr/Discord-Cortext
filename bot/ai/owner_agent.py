@@ -458,7 +458,7 @@ class OwnerAgent:
 
         client = get_owner_gemini_client()
         model = (os.getenv("GEMINI_OWNER_MODEL") or "").strip() or GEMINI_OWNER_MODEL
-        owner_thinking = resolve_thinking_level(model, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "medium")
+        owner_thinking = resolve_thinking_level(model, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "low")
         owner_key_fp = mask_api_key(
             os.environ.get("GEMINI_OWNER_API_KEY", GEMINI_OWNER_API_KEY)
             or os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY)
@@ -517,9 +517,10 @@ class OwnerAgent:
 
         did_reset = False
         tf_already_posted = False
+        tf_posted_summary = ""
 
         # Multi-step tool execution loop (supports parallel tool calls)
-        for _ in range(MAX_TOOL_ITERATIONS):
+        for step_idx in range(MAX_TOOL_ITERATIONS):
             steps = getattr(interaction, "steps", None) or []
             fc_steps = [s for s in steps if getattr(s, "type", None) == "function_call"]
             if not fc_steps:
@@ -555,17 +556,34 @@ class OwnerAgent:
                     executed.append(await _run_step(fc))
 
             result_inputs: List[Dict[str, Any]] = []
+            all_tf_posted = True
+            posted_lines: List[str] = []
             for fc, res_dict, was_reset in executed:
                 if was_reset:
                     did_reset = True
                 if res_dict.get("already_posted_to_discord"):
                     tf_already_posted = True
+                    posted_lines.extend(res_dict.get("outputs") or [])
+                if getattr(fc, "name", "") != "execute_tf_system_action" or not res_dict.get("already_posted_to_discord"):
+                    all_tf_posted = False
                 result_inputs.append({
                     "type": "function_result",
                     "name": fc.name,
                     "call_id": fc.id,
                     "result": [{"type": "text", "text": json.dumps(res_dict, ensure_ascii=False)}],
                 })
+
+            # Fast-path: when step 0 ONLY executed TF action(s) that already posted their
+            # native Discord embed/confirmation, skip the redundant 2nd Gemini round-trip!
+            # (Saves 50% RPM/latency and prevents post-action timeouts.)
+            if step_idx == 0 and all_tf_posted and not did_reset:
+                tf_posted_summary = "\n".join(posted_lines)
+                logger.info("Short-circuiting post-TF round-trip (already posted to Discord) | scope=%s", scope_key)
+                # Do NOT store the unfinished function_call interaction_id as last_interaction_id;
+                # record in local history so follow-ups still remember what was just executed.
+                session.history.append((user_message, tf_posted_summary or "[TF action executed]"))
+                session.last_active = time.time()
+                return ""
 
             interaction = await _create_interaction(result_inputs, getattr(interaction, "id", None))
 
@@ -576,7 +594,7 @@ class OwnerAgent:
         if not did_reset:
             session.record_turn(
                 user_text=user_message,
-                assistant_text=final_text or "[TF action executed]",
+                assistant_text=final_text or tf_posted_summary or "[TF action executed]",
                 interaction_id=getattr(interaction, "id", None),
                 rolled_over=rolled_over,
             )

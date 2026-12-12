@@ -652,6 +652,44 @@ class TestOwnerAgentAndMemory(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(handler.sent[0]["file"])
         self.assertEqual(handler.sent[0]["file"].filename, "cortex_report.md")
 
+    async def test_single_tf_action_short_circuits_second_gemini_call(self):
+        guild = FakeGuild(1001, "Alpha Sector")
+        ch = FakeChannel(5001, "general", guild, [])
+        guild.text_channels = [ch]
+        bot = FakeBot([guild])
+        owner = FakeAuthor(gemini_client.OWNER_DISCORD_ID, "owner", "Owner")
+        handler = FakeHandler(owner, guild, ch)
+
+        tf_cog = MagicMock()
+        tf_cog.execute_tf_action_for_owner = AsyncMock(return_value={
+            "success": True,
+            "action": "remove_activity",
+            "already_posted_to_discord": True,
+            "outputs": ["✅ Removed **39x Training** from **SLATERJL2006**, they now have 0/6 points."],
+        })
+
+        fc_step = types.SimpleNamespace(
+            type="function_call",
+            id="call_tf_1",
+            name="execute_tf_system_action",
+            arguments={"action": "remove_activity", "parameters": {"member_name": "slater", "activity_type": "Training", "quantity": 39}},
+        )
+        resp_step1 = types.SimpleNamespace(id="int_tf_1", steps=[fc_step], output_text=None)
+
+        fake_owner_client = MagicMock()
+        fake_owner_client.aio.interactions.create = AsyncMock(return_value=resp_step1)
+
+        agent = OwnerAgent(bot=bot, tf_cog=tf_cog)
+        with patch("ai.owner_agent.get_owner_gemini_client", return_value=fake_owner_client):
+            reply = await agent.run(handler, "remove 39 trainings from slater", is_tf_guild=True)
+
+        # Should return empty string (Discord already received the native reply) in ONLY 1 Gemini API call!
+        self.assertEqual(reply, "")
+        self.assertEqual(fake_owner_client.aio.interactions.create.call_count, 1)
+        tf_cog.execute_tf_action_for_owner.assert_awaited_once()
+        # Verify thinking_level defaulted to 'low'
+        self.assertEqual(fake_owner_client.aio.interactions.create.call_args.kwargs["generation_config"]["thinking_level"], "low")
+
 
 class _AsyncTypingCtx:
     async def __aenter__(self):
@@ -739,6 +777,31 @@ class TestTFSystemCogSilentRouting(unittest.IsolatedAsyncioTestCase):
         )
         await cog.on_message(owner_thread_msg)
         cog._run_owner_request.assert_awaited_once()
+
+    async def test_handle_remove_activity_respects_quantity(self):
+        os.environ.setdefault("TF_SYSTEM_API_KEY", "test-tf-key")
+        os.environ.setdefault("TF_SYSTEM_API_URL", "http://localhost:5000/api/v1")
+        from cogs import tf_commands
+
+        cog = tf_commands.TFSystemCog(MagicMock())
+        cog._resolve_member = AsyncMock(return_value=({"id": 7, "discord_username": "SLATERJL2006"}, None, None))
+        handler = FakeHandler(
+            user=types.SimpleNamespace(id=gemini_client.OWNER_DISCORD_ID, name="owner"),
+            guild=None,
+            channel=None,
+        )
+
+        mock_remove = AsyncMock(return_value={
+            "success": True,
+            "deleted": 39,
+            "quota_progress": {"total_points": 0, "quota": 6},
+        })
+        with patch.object(tf_commands.tf_api, "remove_activities_by_type", new=mock_remove):
+            await cog._handle_remove_activity(handler, {"member_name": "slater", "activity_type": "Training", "quantity": 39})
+
+        mock_remove.assert_awaited_once()
+        self.assertEqual(mock_remove.call_args.kwargs["quantity"], 39)
+        self.assertIn("39x Training", handler.sent[0]["content"])
 
 
 if __name__ == "__main__":

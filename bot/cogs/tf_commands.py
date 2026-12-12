@@ -888,7 +888,7 @@ class TFSystemCog(commands.Cog):
             # If the server is a registered TF sector, bind tenant scope so TF actions are also available.
             is_tf_guild = await self._resolve_guild_access(message.guild.id)
             if not content:
-                await message.channel.send("👋 Ready! Ask me anything or give me a channel/server scan task.")
+                await message.channel.send("👋 Hello! How can I help you with the Taskforce System?")
                 return
 
             handler = ResponseHandler(message, is_interaction=False)
@@ -2047,9 +2047,10 @@ class TFSystemCog(commands.Cog):
             print(f"Full result: {locals().get('result', 'No result')}")
 
     async def _handle_remove_activity(self, handler: ResponseHandler, params: dict):
-        """Handle single activity removal (supports self via /link and @mentions)."""
+        """Handle activity removal (supports quantity >= 1, self via /link, and @mentions)."""
         member_name = params.get('member_name')
         activity_type = params.get('activity_type')
+        quantity = max(1, int(params.get('quantity') or 1))
 
         member, err, _ = await self._resolve_member(handler, member_name, allow_self=True)
         if err:
@@ -2071,19 +2072,21 @@ class TFSystemCog(commands.Cog):
             result = await tf_api.remove_activities_by_type(
                 member_id=member['id'],
                 activity_type=activity_type,
-                quantity=1,
+                quantity=quantity,
                 discord_user_id=str(handler.user.id),
             )
 
             if result.get('success'):
+                deleted = result.get('deleted', quantity)
                 quota_progress = result.get('quota_progress', {})
                 total_points = quota_progress.get('total_points', 0)
                 quota = quota_progress.get('quota', 0)
                 total_str = f"{int(total_points)}" if isinstance(total_points, (int, float)) and total_points == int(total_points) else f"{total_points}"
                 quota_str = f"{int(quota)}" if isinstance(quota, (int, float)) and quota == int(quota) else f"{quota}"
 
+                qty_prefix = f"{deleted}x " if deleted > 1 else ""
                 await handler.send(
-                    f"✅ Removed **{activity_type}** from **{member_name}**, "
+                    f"✅ Removed **{qty_prefix}{activity_type}** from **{member_name}**, "
                     f"they now have {total_str}/{quota_str} points."
                 )
             else:

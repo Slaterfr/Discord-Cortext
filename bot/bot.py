@@ -124,14 +124,14 @@ if __name__ == "__main__":
         logger.info(
             "Gemini owner config | model=%s thinking=%s key=%s (dedicated)",
             GEMINI_OWNER_MODEL,
-            resolve_thinking_level(GEMINI_OWNER_MODEL, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "medium"),
+            resolve_thinking_level(GEMINI_OWNER_MODEL, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "low"),
             mask_api_key(GEMINI_OWNER_API_KEY),
         )
     else:
         logger.info(
             "Gemini owner config | model=%s thinking=%s (falling back to GEMINI_API_KEY)",
             GEMINI_OWNER_MODEL,
-            resolve_thinking_level(GEMINI_OWNER_MODEL, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "medium"),
+            resolve_thinking_level(GEMINI_OWNER_MODEL, os.getenv("GEMINI_OWNER_THINKING_LEVEL") or "low"),
         )
 
     logger.info("Starting Nexus Bot...")
